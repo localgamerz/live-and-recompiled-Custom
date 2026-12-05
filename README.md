@@ -1,10 +1,14 @@
 <h1 align="center">Live & Recompiled</h1>
 
 <p align="center">
-  <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="400">
+  <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="150">
 </p>
 
 An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Linux and Windows.
+
+**THIS IS AN EXPERIMENTAL BUILD TO ENABLE FEATURES THAT WEREN'T AVAILABLE IN THE GAME!
+
+Planned features of this fork increase dumbot limit to 32(in progress) add splitscreen support to campaign(not started) Full Dualsense controller support with button icon changes in menu, maybe Steaminput support? (not started, likely will need to get full source code) add more playable races in multiplayer(not started, likely will need to get full source code) port BFD multiplayer to live and reloaded(not started, likely will need to get full source code)
 
 This project is **NOT** affiliated with or endorsed by Rare or Microsoft. *Conker* and *Conker: Live & Reloaded* are
 trademarks of their respective owners.
