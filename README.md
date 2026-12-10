@@ -1,14 +1,36 @@
 <h1 align="center">Live & Recompiled</h1>
 
-<p align="center">
-  <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="150">
-</p>
-
 An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Linux and Windows.
 
 **THIS IS AN EXPERIMENTAL BUILD TO ENABLE FEATURES THAT WEREN'T AVAILABLE IN THE GAME!
 
-Planned features of this fork increase dumbot limit to 32(in progress) add splitscreen support to campaign(not started) Full Dualsense controller support with button icon changes in menu, maybe Steaminput support? (not started, likely will need to get full source code) add more playable races in multiplayer(not started, likely will need to get full source code) port BFD multiplayer to live and reloaded(not started, likely will need to get full source code)
+Planned features of this fork increase dumbot limit to 32(in progress)
+add splitscreen support to campaign(not started)
+Full Dualsense controller support with button icon changes in menu, maybe Steaminput support? (not started, likely will need to get full source code?)
+swap engine to x64 instead of x86 and remove xbox dependencies(MUST STILL HAVE A VALID LEGAL COPY TO PLAY!)
+add more playable races in multiplayer(not started, likely will need to get full source code) 
+port BFD multiplayer to live and reloaded(not started, likely will need to get full source code) 
+Texture/ Animation upscale
+Halo style forge and matchmaking(Extremely long term goal)
+
+Build will be committed once dumbot limit is complete
+
+progress preview Completeness values are out of 10
+Dumbot limit, increased and live in game working already 8/10 complete
+Dumbot Ai expansion 4/10 
+Dumbot HP system 10/10
+Dumbot spawn logic 10/10
+Dumbot Team Data 10/10
+Dumbot Objectives logic 2/10
+in game kill credit expansion 5/10
+radar expansion 10/10
+
+Menu section progress
+skyjockey in any level, remove red X 10/10
+Dumbot configurator expansion 8/10
+Dumnbot Roster Expansion 3/10
+
+
 
 This project is **NOT** affiliated with or endorsed by Rare or Microsoft. *Conker* and *Conker: Live & Reloaded* are
 trademarks of their respective owners.
