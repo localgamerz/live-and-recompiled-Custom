@@ -32,6 +32,9 @@
 #include "app/savestate.h"
 #include "audio/audio.h"
 #include "common/achievements.h"
+#include "common/bat_combo.h"
+#include "common/conker_colors.h"
+#include "common/grenade_alert.h"
 #include "common/medbeam.h"
 #include "common/characters.h"
 #include "common/chat.h"
@@ -51,6 +54,8 @@
 #include "common/mouse.h"
 #include "common/presets.h"
 #include "common/prompts.h"
+#include "common/explosions.h"
+#include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
 #include "common/glow.h"
@@ -1079,6 +1084,80 @@ bool Check(const char* label, bool* v) {
     return ImGui::Checkbox(Beside(label, 0.0f, std::min(ImGui::CalcTextSize(T(label)).x + gap, room)), v);
 }
 
+// Conker's colours (conker_colors) by group, a row each with the group's label: a table of cells all as wide, as many a
+// line as fit beside the labels at their least (the same in every row, at most the longest row's), stretched to fill
+// the room, each cell a swatch (it opens a picker; its colour, and its
+// description if any, in its tooltip), the colour's name and a Reset taking it back to the game's colour (greyed out
+// while it is that)
+struct ConkerColorItem {
+    const char* label;
+    conker_colors::Part part;
+    const char* tip = nullptr;  // a hint's text, for the tooltip
+};
+struct ConkerColorRow {
+    const char* label;
+    std::initializer_list<ConkerColorItem> items;
+};
+void ConkerColorTable(std::initializer_list<ConkerColorRow> rows) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float swatch = ImGui::GetFrameHeight();
+    const float reset = ImGui::CalcTextSize(T("reset")).x + st.FramePadding.x * 2.0f;
+    float name = 0.0f;
+    for (const ConkerColorRow& row : rows)
+        for (const ConkerColorItem& item : row.items) name = std::max(name, ImGui::CalcTextSize(T(item.label)).x);
+    int most = 1;  // the longest row's colours: no more columns than that
+    for (const ConkerColorRow& row : rows) most = std::max(most, int(row.items.size()));
+    const float space = st.ItemSpacing.x * 1.5f;  // between a swatch and its name
+    const float least = swatch + space + name + st.ItemInnerSpacing.x + reset;
+    const float gap = st.ItemSpacing.x * 3.0f;
+    for (const ConkerColorRow& row : rows) {
+        ImGui::PushID(row.label);
+        Beside(row.label);
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float room = ImGui::GetContentRegionAvail().x;
+        const int columns = std::clamp(int((room + gap) / (least + gap)), 1, most);
+        const float cell = std::max(least, (room - gap * float(columns - 1)) / float(columns));
+        int i = 0;
+        float y = 0.0f;
+        for (const ConkerColorItem& item : row.items) {
+            if (i && i % columns == 0) y += swatch + st.ItemSpacing.y;
+            const float x = float(i % columns) * (cell + gap);
+            i++;
+            ImGui::PushID(item.label);
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x, start.y + y));
+            const uint32_t rgb = conker_colors::Color(item.part);
+            float c[3] = {float(rgb >> 16 & 0xFF) / 255, float(rgb >> 8 & 0xFF) / 255, float(rgb & 0xFF) / 255};
+            if (ImGui::ColorEdit3("##color", c, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel |
+                                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_DisplayHex |
+                                                   ImGuiColorEditFlags_NoOptions)) {
+                auto byte = [](float f) { return uint32_t(std::lround(std::clamp(f, 0.0f, 1.0f) * 255)); };
+                conker_colors::SetColor(item.part, byte(c[0]) << 16 | byte(c[1]) << 8 | byte(c[2]));
+            }
+            if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                ImGui::Text("%s  #%06X", T(item.label), conker_colors::Color(item.part));
+                if (item.tip) {
+                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 20.0f);
+                    ImGui::TextDisabled("%s", T(item.tip));
+                    ImGui::PopTextWrapPos();
+                }
+                ImGui::EndTooltip();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x + swatch + space,
+                                             start.y + y + std::round((swatch - ImGui::GetTextLineHeight()) * 0.5f)));
+            ImGui::TextUnformatted(T(item.label));
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x + cell - reset, start.y + y));
+            ImGui::BeginDisabled(conker_colors::g_color[item.part].empty());
+            if (ImGui::Button(T("reset"), ImVec2(reset, 0))) conker_colors::g_color[item.part].clear();
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        // on below the row's cells
+        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + y + swatch));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        ImGui::PopID();
+    }
+}
+
 // the device in a player's keyboard, mouse or controller slot; picking one another player has moves it here
 void DeviceCombo(int player, input::Kind kind) {
     using input::Kind;
@@ -2043,6 +2122,8 @@ void Draw(double fps) {
     MenuStyle();
     chat::Draw(T("team"), T("all"));  // under the menu
     subtitles::Draw();  // the speech bubbles as subtitles, under the menu too
+    bat_combo::Draw();  // the bat combo's timing ring
+    grenade_alert::Draw();  // a match's grenade nearby icons
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();
@@ -2541,7 +2622,10 @@ void Draw(double fps) {
                     constexpr uint32_t kRates[] = {30, 60, 120, 180, 240};
                     int rate = 0;
                     // past the first rate to reach the monitor's refresh, greyed out (a setting there runs at it)
-                    const uint32_t most = display::MostFrameRate();
+                    uint32_t most = display::MostFrameRate();
+                    // and past what DLSS frame generation makes on this GPU while it is the generator
+                    if (const int between = gpu::g_dlssg_between.load(); between && s.frame_generator == "dlss")
+                        most = std::min(most, uint32_t(between + 1) * 60);
                     uint32_t off = 0;
                     for (int i = 0; i < 5; i++) {
                         if (kRates[i] > most) off |= 1u << i;
@@ -2566,6 +2650,47 @@ void Draw(double fps) {
                     } else {
                         Check("v_sync", &s.vsync);
                         Hint("hint_waits_for_the_display_to", true);
+                    }
+                    // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
+                    // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the
+                    // Vulkan renderer
+                    if (app::Get().frame_generation > 1) {
+                        int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
+                        // FSR 3 makes up to three pictures between the game's frames (2x to 4x), and only in the
+                        // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
+                        // kept, the game's drawing again meanwhile)
+                        const int fg_state = gpu::g_fsr3_fg_state.load();
+                        const bool fsr_runs = fg_state == 1 && !D3d11();
+                        // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game), and
+                        // makes as many pictures between as the GPU allows (known once NGX has been asked)
+                        const int dg_state = gpu::g_dlssg_state.load();
+                        const int dg_between = gpu::g_dlssg_between.load();
+                        const bool dlss_fits = dg_between == 0 || int(app::Get().frame_generation) - 1 <= dg_between;
+                        const bool dlss_runs = dg_state == 1 && !D3d11() && dlss_fits;
+                        const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
+                        // greyed, DLSS says why in parentheses
+                        char dlss_name[64];
+                        const char* dlss_label = "generator_dlss";
+                        if (!dlss_runs && gen != 2) {
+                            if (D3d11()) {
+                                dlss_label = "generator_dlss_vulkan";
+                            } else if (dg_state != 1) {
+                                dlss_label = "generator_dlss_unavailable";
+                            } else {
+                                std::snprintf(dlss_name, sizeof dlss_name, T("generator_dlss_up_to"), unsigned(dg_between + 1) * 60);
+                                dlss_label = dlss_name;
+                            }
+                        }
+                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", dlss_label}, greyed))
+                            s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
+                        Hint(gen == 2   ? (D3d11()           ? NoVulkan()
+                                           : !dlss_fits      ? "hint_generator_dlss_limit"
+                                           : dg_state == 1   ? "hint_generator_dlss"
+                                                             : "hint_generator_dlss_failed")
+                             : gen == 1 ? (D3d11()           ? NoVulkan()
+                                           : fg_state == 2   ? "hint_generator_fsr3_failed"
+                                                             : "hint_generator_fsr3")
+                                        : "hint_generator_game", true);
                     }
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)
@@ -2722,6 +2847,10 @@ void Draw(double fps) {
                     Hint("hint_how_strong_the_game_s_glow");
                     SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
+                    ImGui::BeginDisabled(D3d11());
+                    Check("smooth_depth_of_field", &s.smooth_depth_of_field);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
                 }
 
                 if (Section("lighting")) {
@@ -2730,6 +2859,28 @@ void Draw(double fps) {
                     if (lighting::g_per_pixel) {
                         SettingSlider("rim_light", &lighting::g_rim);
                         Hint("hint_lights_the_edges_of_characters");
+                        Check("eye_shading", &lighting::g_eyes);
+                        Hint("hint_eyes_react_to_light");
+                        // the eyes' sliders stay out of sight until asked for (not saved: closed on each start)
+                        static bool customize_eyes = false;
+                        if (lighting::g_eyes) Check("customize_eyes", &customize_eyes);
+                        if (lighting::g_eyes && customize_eyes) {
+                            SettingSlider("eye_pupil_width", &lighting::g_eye.pupil_width);
+                            SettingSlider("eye_pupil_height", &lighting::g_eye.pupil_height);
+                            SettingSlider("eye_iris_width", &lighting::g_eye.iris_width);
+                            SettingSlider("eye_iris_height", &lighting::g_eye.iris_height);
+                            SettingSlider("eye_pupil_reaction", &lighting::g_eye.pupil_reaction);
+                            SettingSlider("eye_iris_detail", &lighting::g_eye.iris_detail);
+                            SettingSlider("eye_inner_ring", &lighting::g_eye.inner_ring);
+                            SettingSlider("eye_ring_tuck", &lighting::g_eye.ring_tuck);
+                            SettingSlider("eye_iris_brightness", &lighting::g_eye.iris_brightness);
+                            SettingSlider("eye_depth", &lighting::g_eye.depth);
+                            SettingSlider("eye_crescent", &lighting::g_eye.caustic);
+                            SettingSlider("eye_sparkle", &lighting::g_eye.sparkle);
+                            SettingSlider("eye_reflection", &lighting::g_eye.reflection);
+                            SettingSlider("eye_roundness", &lighting::g_eye.roundness);
+                            SettingSlider("eye_catchlights", &lighting::g_eye.catchlights);
+                        }
                     }
                     const bool smoother = gpu::g_lightmap_smoothing.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(!smoother);
@@ -2880,6 +3031,13 @@ void Draw(double fps) {
                     Hint("hint_faraway_grass_sways_stays_thick", true);
                     Check("dynamic_water", &water::g_dynamic);
                     Hint("hint_water_ripples_and_makes_waves", true);
+                    // drawn by the Vulkan renderer alone (gpu::WorldEffect)
+                    ImGui::BeginDisabled(D3d11());
+                    Check("modern_explosions", &explosions::g_on);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_explosions_drawn_as_fire", true);
+                    Check("solid_lasers", &lasers::g_on);
+                    Hint("hint_solid_lasers", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
                     // the redrawn pictures are bound by the Vulkan renderer alone (gpu::Replacement)
@@ -2948,7 +3106,40 @@ void Draw(double fps) {
                     Hint("hint_ropes_swing_realistically_when_conker", true);
                     Check("hoodie_physics", &cords::g_on);
                     Hint("hint_hoodie_physics", true);
+                    int bat = int(std::min<uint32_t>(bat_combo::g_mode, bat_combo::kModes - 1));
+                    if (Segmented("bat_combo", &bat, {"original", "bat_hold", "bat_mash", "bat_indicator"}))
+                        bat_combo::g_mode = uint32_t(bat);
+                    Hint(bat == bat_combo::kHold     ? "hint_bat_hold"
+                         : bat == bat_combo::kMash   ? "hint_bat_mash"
+                         : bat == bat_combo::kIndicator ? "hint_bat_indicator"
+                                                        : "hint_bat_original",
+                         true);
                 }
+
+                if (Section("conker_colors")) {
+                    ImGui::BeginDisabled(D3d11());
+                    Check("custom_colors", &conker_colors::g_on);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_conker_colors", true);
+                    if (conker_colors::g_on && !D3d11()) {
+                        using conker_colors::Part;
+                        ConkerColorTable({
+                            {"conker_clothing", {{"conker_hoodie", Part::kHoodie},
+                                                 {"conker_hood", Part::kHood},
+                                                 {"conker_hoodie_trim", Part::kTrim, "hint_conker_hoodie_trim"},
+                                                 {"conker_cords", Part::kCords},
+                                                 {"conker_shorts", Part::kShorts}}},
+                            {"conker_shoes", {{"conker_shoe_main", Part::kShoes},
+                                              {"conker_shoe_tips", Part::kShoeTip},
+                                              {"conker_soles", Part::kSole}}},
+                            {"conker_fur", {{"conker_fur_main", Part::kFur},
+                                            {"conker_fur_light", Part::kFurLight, "hint_conker_fur_light"},
+                                            {"conker_fur_white", Part::kFurWhite, "hint_conker_fur_white"}}},
+                            {"conker_eyes", {{"conker_irises", Part::kIris}}},
+                        });
+                    }
+                }
+                conker_colors::Apply();  // the colours as just changed (cheap when they weren't)
                 end_tab();
             }
 
@@ -3125,6 +3316,10 @@ void Draw(double fps) {
                     if (Segmented("team_colors", &team, {"green_red", "blue_orange"}))
                         display::g_team_colors = uint32_t(team);
                     Hint("hint_the_colors_a_match_tells", true);
+                    Check("sneeker_indicator", &bat_combo::g_sneeker);
+                    Hint("hint_sneeker_indicator", true);
+                    Check("grenade_alert", &grenade_alert::g_enabled);
+                    Hint("hint_grenade_alert", true);
                     Check("readable_menu_hints", &menus::g_bright_hints);
                     Hint("hint_the_hints_above_and_below", true);
                 }

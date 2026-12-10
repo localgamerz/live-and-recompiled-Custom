@@ -206,6 +206,12 @@ inline bool DlssCnn(uint32_t network) {
 // FSR 3.1 as the Vulkan renderer found it, for the menu: 0 not there (another renderer, or a GPU without what it
 // needs), 1 there, 2 there but its shaders failed to compile (the log says why)
 inline std::atomic<int> g_fsr3_state{0};
+// FSR 3's frame generation likewise (the Vulkan renderer's gpu/fsr3_fg.cpp), for the menu
+inline std::atomic<int> g_fsr3_fg_state{0};
+// DLSS frame generation (NGX in the DLSS module): 0 none, 1 can run, 2 failed to start or isn't on this GPU, 3 no module
+inline std::atomic<int> g_dlssg_state{0};
+// the most pictures NGX makes between two (3 on an RTX 50 series card, 1 before): 0 until NGX has been asked
+inline std::atomic<int> g_dlssg_between{0};
 // the D3D11 renderer draws: the menu greys out what only Vulkan's draws (adaptive fur shading, picture timing, the
 // colour vision simulation, the calibration's patterns)
 inline std::atomic<bool> g_d3d11{false};

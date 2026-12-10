@@ -838,6 +838,9 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
     // a program that never writes oFog leaves its draws unfogged: Conker's blood drops (point sprites) are drawn with
     // the vertex fog the library pushes for D3DFOG_NONE, which on a zero oFog came out flat fog color
     if (!fog) s += "    o.fogamt = 1;\n";
+    // a texture_key entry's (taking whatever program draws with its texture): x0 and x1 set for its pixel shader,
+    // which its vs may make more of
+    if (shading && Shading(shading).texture_key) s += "    o.x0 = o.pos;\n    o.x1 = 0;\n";
     if (shading) s += std::string(Shading(shading).vs) + "\n";
     return s + kVsReturn;
 }
@@ -949,6 +952,7 @@ uint64_t MatchProgramShading(const std::vector<uint32_t>& prog) {
     uint64_t m = 0;
     for (size_t i = 0; i < g_program_shading.size() && i < 64; i++) {
         const ProgramShading& e = g_program_shading[i];
+        if (e.texture_key) continue;  // fixed function draws by their texture (DrawShading)
         bool all = s.find(e.match) != std::string::npos;
         for (const char* a : e.also)
             if (a && s.find(a) == std::string::npos) all = false;
@@ -1078,9 +1082,11 @@ FixedKey MakeFixedKey(const State& s) {
 }
 
 // D3D's fixed function vertex pipeline: transform, lighting in view space, texture coordinate generation and transforms
-std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f, bool motion) {
+std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f, bool motion,
+                            uint32_t shading) {
     motion = motion && !pretransformed;
-    std::string s = Common(0, motion);
+    if (pretransformed) shading = 0;
+    std::string s = Common(shading, motion);
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
@@ -1185,9 +1191,10 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc3 = oT3;
     o.fogamt = fogfactor(abs(cp.z));
     o.psize = oPts.x;
-    return o;
-}
 )";
+    // a ProgramShading's texture_key entry: the positions its pixel shader works in, then its own hook
+    if (shading) s += "    o.x0 = float4(vp, 1);\n    o.x1 = float4(ip.xyz, 1);\n" + std::string(Shading(shading).fixed_vs) + "\n";
+    return s + kVsReturn;
     return s;
 }
 
@@ -1212,6 +1219,7 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     if (k.fog_tint) s += k.fog_tint == 2 ? "    float fogt = 1 - fogin.a;\n    fogin.a = 1;\n" : "    float fogt = fogin.a;\n    fogin.a = 1;\n";
     // DEPTH_PASS is 1 in depth_alpha's (and a g_surface_depth surface's) depth pass, 0 otherwise, for all its hooks
     if (k.shading) s += F("#define DEPTH_PASS %d\n", k.depth_pass ? 1 : 0);
+    if (k.shading) s += F("#define PS_VARIANT %u\n", Shading(k.shading).variant ? Shading(k.shading).variant(k) : 0u);
     if (k.shading && *Shading(k.shading).coords) s += std::string(Shading(k.shading).coords) + "\n";
     std::string body;
     std::string pre;

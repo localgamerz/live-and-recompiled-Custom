@@ -5,7 +5,10 @@
 #include "common/settings_registry.h"
 
 #include "common/achievements.h"
+#include "common/bat_combo.h"
+#include "common/grenade_alert.h"
 #include "common/characters.h"
+#include "common/conker_colors.h"
 #include "common/cutscenes.h"
 #include "common/display.h"
 #include "common/fur.h"
@@ -21,6 +24,8 @@
 #include "common/menus.h"
 #include "common/presets.h"
 #include "common/prompts.h"
+#include "common/explosions.h"
+#include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
 #include "common/subtitles.h"
@@ -65,6 +70,7 @@ std::span<const app::Setting> Registry() {
         {"fps_cap", &s.fps_cap, 60, kNo},
         {"vsync", &s.vsync, true, kNo},
         {"picture_timing_exact", &s.picture_timing_exact, false, kNo},
+        {"frame_generator", &s.frame_generator, "game", {"game", "game", "game", "game"}},
         {"adaptive_interp", &s.adaptive_interp, true, kNo},
         {"fps_overlay", &ui::g_fps_overlay, false, kNo},
 
@@ -90,10 +96,27 @@ std::span<const app::Setting> Registry() {
         Setting{"ambient_occlusion_radius", &s.ambient_occlusion_radius, 30, {50, 50, 50, 50}}.Range(5, 200),
         Setting{"glow", &glow::g_percent, 100, {100, 100, 100, 100}}.Range(0, 200),  // the game's glow, % of its strength (glow.cpp)
         Setting{"motion_blur", &s.motion_blur, 0, {0, 0, 0, 0}}.Range(0, 100),
+        {"smooth_depth_of_field", &s.smooth_depth_of_field, true, {false, true, true, true}},
 
         // lighting
         {"per_pixel_lighting", &lighting::g_per_pixel, true, {false, false, true, true}},  // lit per pixel (lighting.cpp)
         Setting{"rim_light", &lighting::g_rim, 0, {0, 0, 50, 50}}.Range(0, 100),  // edges lit against the background, per pixel lighting
+        {"eye_shading", &lighting::g_eyes, true, {false, false, true, true}},  // procedural eyes, per pixel lighting (lighting.cpp)
+        Setting{"eye_pupil_width", &lighting::g_eye.pupil_width, 130, {130, 130, 130, 130}}.Range(0, 200),
+        Setting{"eye_pupil_height", &lighting::g_eye.pupil_height, 92, {92, 92, 92, 92}}.Range(0, 200),
+        Setting{"eye_iris_width", &lighting::g_eye.iris_width, 110, {110, 110, 110, 110}}.Range(20, 200),
+        Setting{"eye_iris_height", &lighting::g_eye.iris_height, 104, {104, 104, 104, 104}}.Range(20, 200),
+        Setting{"eye_pupil_reaction", &lighting::g_eye.pupil_reaction, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_iris_detail", &lighting::g_eye.iris_detail, 35, {35, 35, 35, 35}}.Range(0, 200),
+        Setting{"eye_inner_ring", &lighting::g_eye.inner_ring, 37, {37, 37, 37, 37}}.Range(20, 150),
+        Setting{"eye_ring_tuck", &lighting::g_eye.ring_tuck, 57, {57, 57, 57, 57}}.Range(0, 90),
+        Setting{"eye_iris_brightness", &lighting::g_eye.iris_brightness, 95, {95, 95, 95, 95}}.Range(30, 150),
+        Setting{"eye_depth", &lighting::g_eye.depth, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_crescent", &lighting::g_eye.caustic, 200, {200, 200, 200, 200}}.Range(0, 200),
+        Setting{"eye_sparkle", &lighting::g_eye.sparkle, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_reflection", &lighting::g_eye.reflection, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_roundness", &lighting::g_eye.roundness, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_catchlights", &lighting::g_eye.catchlights, 0, {0, 0, 0, 0}}.Range(0, 200),
         {"smooth_lightmaps", &s.smooth_lightmaps, true, {false, true, true, true}},
         Setting{"lightmap_smoothing", &s.lightmap_smoothing, 5, {5, 5, 5, 5}}.Range(1, 10),
         {"lightmap_size", &s.lightmap_size, 512, {512, 512, 512, 1024}},
@@ -111,6 +134,8 @@ std::span<const app::Setting> Registry() {
         {"grass_max_lod", &grass::g_max_lod, true, {false, true, true, true}},  // distant grass keeps all its blades (hooks.cpp)
         {"grass_fade", &grass::g_fade, false, {true, false, false, false}},  // distant grass fades out, else solid however far (hooks.cpp)
         {"dynamic_water", &water::g_dynamic, false, {false, true, true, true}},  // flowing, rippling water (water.cpp)
+        {"modern_explosions", &explosions::g_on, false, kNo},  // blasts drawn by the runtime (explosions.cpp)
+        {"solid_lasers", &lasers::g_on, true, kNo},  // laser sights drawn as solid beams (lasers.cpp)
         {"floor_depth", &reflection::g_floor_depth, true, {false, true, true, true}},  // floors over reflections blur by their own depth (reflection.cpp)
         {"redrawn_hud", &hud_art::g_on, true, kNo},  // HUD art drawn from vector pictures (hud_art.cpp)
         {"texture_pack", &s.texture_pack, true, kNo},  // a texture pack's pictures drawn, where one is installed (gpu/texture_pack.h)
@@ -131,6 +156,21 @@ std::span<const app::Setting> Registry() {
         {"fade_loads", &loading::g_fade, true, kNo},  // a fade to black instead of loading screens (hooks.cpp)
         {"rope_physics", &rope::g_physics, true, {false, true, true, true}},  // ropes swing as a weighted chain (rope.cpp)
         {"hoodie_physics", &cords::g_on, true, {false, true, true, true}},  // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
+        // Conker's colours, "#rrggbb" or "" for the game's (conker_colors.cpp)
+        {"conker_colors", &conker_colors::g_on, false, kNo},
+        {"conker_hoodie", &conker_colors::g_color[conker_colors::kHoodie], "", kNo},
+        {"conker_hood", &conker_colors::g_color[conker_colors::kHood], "", kNo},
+        {"conker_hoodie_trim", &conker_colors::g_color[conker_colors::kTrim], "", kNo},
+        {"conker_cords", &conker_colors::g_color[conker_colors::kCords], "", kNo},
+        {"conker_shorts", &conker_colors::g_color[conker_colors::kShorts], "", kNo},
+        {"conker_shoes", &conker_colors::g_color[conker_colors::kShoes], "", kNo},
+        {"conker_shoe_tips", &conker_colors::g_color[conker_colors::kShoeTip], "", kNo},
+        {"conker_soles", &conker_colors::g_color[conker_colors::kSole], "", kNo},
+        {"conker_fur", &conker_colors::g_color[conker_colors::kFur], "", kNo},
+        {"conker_fur_light", &conker_colors::g_color[conker_colors::kFurLight], "", kNo},
+        {"conker_fur_white", &conker_colors::g_color[conker_colors::kFurWhite], "", kNo},
+        {"conker_irises", &conker_colors::g_color[conker_colors::kIris], "", kNo},
+        Setting{"bat_combo", &bat_combo::g_mode, bat_combo::kOriginal, kNo}.Range(0, bat_combo::kModes - 1),  // the bat's three-hit combo: 0 the game's timing, 1 hold, 2 mash, 3 indicator (bat_combo.cpp)
         {"achievements", &achievements::g_enabled, true, kNo},  // achievements are earned, locally (achievements.cpp)
 
         // multiplayer
@@ -145,6 +185,8 @@ std::span<const app::Setting> Registry() {
         {"medgun_beam", &medbeam::g_enabled, true, kNo},  // the medgun's heal beam in a match (medbeam.cpp)
         {"sharp_drone_view", &display::g_sharp_drone, true, kNo},  // the Sneeker drone's view sharp, no haze (display.cpp)
         {"no_friendly_fire", &syslink::g_no_friendly_fire, false, kNo},  // a match's teammates don't hurt each other; online the host's (friendly_fire.cpp)
+        {"sneeker_indicator", &bat_combo::g_sneeker, false, kNo},  // a ring times the Sneeker's katana and saber combo in a match (bat_combo.cpp)
+        {"grenade_alert", &grenade_alert::g_enabled, true, kNo},  // a match's "grenade nearby" icons round the view's centre (grenade_alert.cpp)
         {"bright_menu_hints", &menus::g_bright_hints, true, kNo},  // solid page hints (menus.cpp)
 
         // audio

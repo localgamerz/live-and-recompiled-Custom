@@ -80,6 +80,9 @@ struct Settings {
     // pictures shown per frame the title presents: 1 (off), or 2 to 4, the ones between made from the frames around
     // them; the title sets it (Conker from its frame rate), it isn't saved
     uint32_t frame_generation = 1;
+    // what makes those pictures: "game" (the title's own frame drawn again between, gpu::interp), "fsr3" (AMD's FSR 3
+    // frame generation over the frame's pictures and the motion pass) or "dlss" (NVIDIA's, through NGX)
+    std::string frame_generator{};
     uint32_t aniso{};                // 0 as the game asks
     uint32_t msaa{};                 // samples per pixel of the frame-sized targets: 1 (off), 2, 4 or 8
     // effects over the 3D picture, before the title's 2D draws: SMAA, then film grain and chromatic aberration in %
@@ -92,6 +95,9 @@ struct Settings {
     // motion blur from the camera's turning and moving (the picture's depth through the camera's view now and a frame
     // before, gpu::ViewConstants::camera): the blur's length as a % of the camera's motion between two pictures, 0 off
     uint32_t motion_blur{};
+    // the title's depth of field drawn as a lens blur at the picture's size, in place of its 128x128 copy of the frame
+    // cross-faded in (the Vulkan renderer's SmoothDepthOfField)
+    bool smooth_depth_of_field{};
     Fog fog{};
     // the levels' baked lightmaps made larger, their aliased light and shadow edges smoothed along themselves
     // (the Vulkan renderer's lightmap smoother, gpu::PrepareLightmap)

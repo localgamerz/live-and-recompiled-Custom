@@ -259,7 +259,9 @@ float4 grade(O i) : SV_Target {
 // ground (F3 capture 093203_0);
 // apply (the picture at t0, the occlusion at t1) darkens the picture by it. b1: px the picture's 1 / size, the reach,
 // the strength; frame the guest size and A, B of depth = A + B / w; vp the viewport's x y scale and offset; pr and pr2
-// the projection's x row (x, z, w) and y row (y, z, w)
+// the projection's x row (x, z, w) and y row (y, z, w); pr.w 1 turns each pixel's spiral by the gradient noise it had
+// before the 4x4 tile (XBE_AO_OLD_NOISE, Vulkan), 0 otherwise; pr2.w 1 counts each tap by its cosine past 0.1 as before
+// the fold threshold and the layer test (XBE_AO_OLD_FOLD, Vulkan), 0 otherwise
 inline const char* kOcclusionHlsl = R"(
 cbuffer B : register(b1) { float4 px; float4 frame; float4 vp; float4 pr; float4 pr2; };
 Texture2D a : register(t0);
@@ -284,29 +286,59 @@ float3 ViewAt(float2 uv) {
     float2 clip = (uv * frame.xy - vp.zw) * w / vp.xy;
     return float3((clip.x - pr.y * z - pr.z) / pr.x, (clip.y - pr2.y * z - pr2.z) / pr2.x, z);
 }
+// the normal at the depth texel holding uv, whose position is p, facing the camera: the neighbour on the nearer side of
+// each axis, so an edge doesn't bend it
+float3 NormalAt(float2 uv, float3 p) {
+    uv = Snap(uv);
+    float3 r = ViewAt(uv + float2(px.x, 0)) - p, l = p - ViewAt(uv - float2(px.x, 0));
+    float3 u = ViewAt(uv + float2(0, px.y)) - p, d = p - ViewAt(uv - float2(0, px.y));
+    float3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(d.z) ? u : d));
+    return dot(n, p) > 0 ? -n : n;
+}
 float4 occlusion(O i) : SV_Target {
     float2 uv = Base(i.p);
     if (DepthAt(uv) >= 0.9999999) return 1;
     float3 p = ViewAt(uv);
-    // the neighbour on the nearer side of each axis, so an edge doesn't bend the normal
-    float3 r = ViewAt(uv + float2(px.x, 0)) - p, l = p - ViewAt(uv - float2(px.x, 0));
-    float3 u = ViewAt(uv + float2(0, px.y)) - p, d = p - ViewAt(uv - float2(0, px.y));
-    float3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(d.z) ? u : d));
-    if (dot(n, p) > 0) n = -n;
+    float3 n = NormalAt(uv, p);
     // the reach in guest pixels; under two it would sample the pixel's own surface
     float reach = px.z, w = -p.z;
     float rpx = reach * abs(pr.x * vp.x) / w;
     if (rpx < 2) return 1;
-    float turn = 6.2831853 * frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
+    // the spiral's turn, per pixel from a 4x4 tile: each four pixels along a row or a column hold all four quarter
+    // turns, so the blur, which at a crease between two surfaces runs along it alone, evens them out there. The
+    // gradient noise it had came round again every 9 pixels along a row, past the blur's reach: the crease where the
+    // cave's wall goes into the river (F3 capture 172748_0) was shaded in dashes some 18 pixels apart, fixed to the
+    // screen, its darkness swinging by some 18% (the passes run over the capture's depth)
+    uint2 q = uint2(i.p.xy) & 3;
+    float turn = pr.w > 0.5 ? 6.2831853 * frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))))
+                            : 6.2831853 * ((((q.x + q.y) & 3) * 4 + q.x) + 0.5) / 16;
     float sum = 0, r2 = reach * reach;
     const int kTaps = 12;
     [unroll] for (int k = 0; k < kTaps; k++) {
         float f = (k + 0.5) / kTaps, ang = f * 7 * 6.2831853 + turn;  // seven turns
         float2 q = uv + rpx * f * float2(cos(ang), sin(ang)) / frame.xy;
-        float3 v = ViewAt(q) - p;
-        float vv = dot(v, v), fall = max(1 - vv / r2, 0);
-        sum += fall * max(dot(v, n) * rsqrt(vv + 1e-4 * r2) - 0.1, 0);
+        float3 t = ViewAt(q), v = t - p;
+        float vv = dot(v, v), fall = max(1 - vv / r2, 0), c = dot(v, n) * rsqrt(vv + 1e-4 * r2);
+        float e = max(c - 0.5, 0);
+        if (pr2.w > 0.5) {
+            sum += fall * max(c - 0.1, 0);
+        } else {
+            [branch] if (e * fall > 0) {
+                // a tap on a surface facing as this one does is a layer laid over it, not something standing out of
+                // it: the leaves the caves lay as sheets some 19 units off their walls (F3 capture 181740_0) drew
+                // their outlines on the wall round them. Under a table or a ledge the occluder faces the other way,
+                // and a wall into the floor or the next facet of a fold at least 45 degrees off, so those still count
+                float layer = smoothstep(0.75, 0.95, dot(NormalAt(q, t), n));
+                sum += fall * e * e * 7.2 * (1 - layer);
+            }
+        }
     }
+    // a tap counts by the square of how far its cosine to the normal passes 0.5, so where two flat faces of one
+    // surface meet in a shallow fold, which the game shades as one smooth surface (the caves' rock, its facets folded
+    // by up to some 45 degrees), the occlusion leaves it be: a fold's darkness was some 0.65 at the crease from 45
+    // degrees up, as deep as a corner's, and drew the walls' facets in dark lines (F3 captures 180346_0, 180353_0).
+    // Now folds to 40 degrees take none, 45 a tenth of it, corners of 65 degrees and more (a wall into the floor,
+    // something stood on the ground) as much as they had, the sevenfold making up for the square
     // a linear falloff and thrice the sum: with the square of it and twice, a contact shadow darkened by a fifth at most
     float o = saturate(1 - px.w * 3 * sum / kTaps);
     return lerp(1, o, saturate(rpx / 2 - 1));
@@ -487,6 +519,15 @@ O vs(uint id : SV_VertexID) {
 }
 #ifdef SMAA_EDGES
 float4 edges(O i) : SV_Target {
+#ifdef SMAA_MASKED
+    // only round what the depth marks (within 2 pixels of a pixel written in the slice just past the near plane)
+    bool near = false;
+    int2 at = int2(i.p.xy), last = int2(px.zw) - 1;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+            near = near || depthTex.Load(int3(clamp(at + int2(x, y), 0, last), 0)) < 1.5e-3;
+    if (!near) discard;
+#endif
     float4 off[3];
     SMAAEdgeDetectionVS(i.uv, off);
     return float4(SMAALumaEdgeDetectionPS(i.uv, off, 0u), 0, 0);
@@ -511,17 +552,21 @@ float4 blend(O i) : SV_Target {
 
 // SMAA's pass 0 edges (colorTex at t0), 1 blending weights (edgesTex, areaTex, searchTex at t0 to t2), 2 neighbourhood
 // blending (colorTex, blendTex at t0 and t1); the names a pass doesn't read, its functions' all the same, sit at t3
+// pass 3: pass 0 only where the depth (t1) holds a pixel in the slice the health chocolate draws in (SmaaAgain)
 inline const char* SmaaHlsl(int pass) {
-    static const std::array<std::string, 3> src = [] {
+    static const std::array<std::string, 4> src = [] {
         const char* names[] = {"colorTex", "edgesTex", "areaTex", "searchTex", "blendTex", "tex", "predicationTex",
                                "depthTex", "velocityTex", "currentColorTex", "previousColorTex"};
-        const std::vector<std::string> used[3] = {{"colorTex"}, {"edgesTex", "areaTex", "searchTex"},
-                                                  {"colorTex", "blendTex"}};
-        const char* defines[3] = {"#define SMAA_EDGES\n", "#define SMAA_WEIGHTS\n", "#define SMAA_BLEND\n"};
-        std::array<std::string, 3> out;
-        for (size_t p = 0; p < 3; p++) {
+        const std::vector<std::string> used[4] = {{"colorTex"}, {"edgesTex", "areaTex", "searchTex"},
+                                                  {"colorTex", "blendTex"}, {"colorTex"}};
+        const char* defines[4] = {"#define SMAA_EDGES\n", "#define SMAA_WEIGHTS\n", "#define SMAA_BLEND\n",
+                                  "#define SMAA_EDGES\n#define SMAA_MASKED\n"};
+        std::array<std::string, 4> out;
+        for (size_t p = 0; p < 4; p++) {
             std::string g = defines[p];
+            if (p == 3) g += "Texture2D<float> depthTex : register(t1);\n";
             for (const char* n : names) {
+                if (p == 3 && std::string(n) == "depthTex") continue;
                 auto at = std::find(used[p].begin(), used[p].end(), n);
                 size_t reg = at == used[p].end() ? 3 : size_t(at - used[p].begin());
                 g += "Texture2D " + std::string(n) + " : register(t" + std::to_string(reg) + ");\n";
@@ -562,5 +607,115 @@ inline bool CameraMotion(const std::array<float, 4> (&n)[3], const std::array<fl
     const float moved = std::sqrt(d[3] * d[3] + d[7] * d[7] + d[11] * d[11]);
     return turn_cos > 0.866f && moved < 400.0f;
 }
+
+// Smooth depth of field (app::Settings::smooth_depth_of_field, Vulkan): the title's composite (NoteDepthOfField's
+// table, its blur at each host depth) drawn as a lens blur at the picture's size, in place of its 128x128 copy of the
+// frame cross-faded in. A pixel's blur is the table's at its depth, signed: negative nearer than the focus (the least
+// blur), a disc of up to dof.x half size pixels across at 1. A blurred foreground spreads over what's behind it and an
+// in focus one doesn't smear into the blurred background round it (the copy's halo).
+// down (t0 the depth, t1 the frame, t2 the table): half size, the colour of the four pixels and their blur in alpha,
+// the nearest's when one is nearer than the focus. A pixel fur's mark covers (fur.x, the frame's alpha, as
+// kDepthBytesHlsl) takes the depth of the nearest covered pixel round it that wrote one.
+// nearh and nearv (t0 the half size picture, then nearh's): the most near blur reaching each half size pixel, along a
+// row then a column. gather (t0 the half size picture, t1 nearv's): the disc, alpha how much of it to lay over the
+// pixel. apply (t0 the frame, t1 gather's, t2 the depth, t3 the table): onto the frame, its alpha as the title's
+// composite left it. b1: px 1 / size and size, hp the same at half size, dof the most blur in half size pixels, the
+// focus depth, fur.x and fur.z of kDepthBytesHlsl
+inline const char* kSmoothDofHlsl = R"(
+cbuffer B : register(b1) { float4 px; float4 hp; float4 dof; };
+Texture2D a : register(t0);
+Texture2D b : register(t1);
+Texture2D c : register(t2);
+Texture2D d : register(t3);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+// the blur at a host depth from the table (its 256 bins over 0..1, t2 in down), signed by the side of the focus.
+// No texture passed to a function: not valid SPIR-V without a legalizing pass (SpreadTap)
+float Blur(float z) {
+    float k = c.SampleLevel(ls, float2(z, 0.5), 0).r;
+    return z < dof.y ? -k : k;
+}
+bool Furred(int2 p) { return b.Load(int3(p, 0)).a >= 0.5; }
+float DepthOf(int2 p) {
+    float own = saturate(a.Load(int3(p, 0)).r);
+    if (dof.z == 0 || !Furred(p)) return own;
+    int2 size = int2(px.zw);
+    [loop] for (int ring = 1; ring <= 8; ring++) {
+        float best = own;
+        [unroll] for (int t = 0; t < 8; t++) {
+            float ang = (t + (ring & 1) * 0.5) * 0.7853982;
+            int2 q = clamp(p + int2(round(float2(cos(ang), sin(ang)) * ring * dof.w)), 0, size - 1);
+            float z = saturate(a.Load(int3(q, 0)).r);
+            if (z < best && Furred(q)) best = z;
+        }
+        if (best < own) return best;
+    }
+    return own;
+}
+float4 down(O i) : SV_Target {
+    int2 base = int2(i.p.xy) * 2, last = int2(px.zw) - 1;
+    float3 col = 0;
+    float nearest = 0, far = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        int2 q = min(base + int2(k & 1, k >> 1), last);
+        col += b.Load(int3(q, 0)).rgb;
+        float f = Blur(DepthOf(q));
+        nearest = min(nearest, f);
+        far += max(f, 0);
+    }
+    return float4(col / 4, nearest < 0 ? nearest : far / 4);
+}
+// the most near blur along an axis whose disc reaches the pixel
+float4 NearAlong(float2 uv, float2 step, bool first) {
+    float r = dof.x, most = 0;
+    [loop] for (int k = -16; k <= 16; k++) {
+        if (abs(k) > r + 1) continue;
+        float4 t = a.SampleLevel(ps, uv + step * k, 0);
+        float n = first ? max(-t.a, 0) : t.r;
+        if (n * r >= abs(k) - 0.5) most = max(most, n);
+    }
+    return float4(most, 0, 0, 1);
+}
+float4 nearh(O i) : SV_Target { return NearAlong(i.uv, float2(hp.x, 0), true); }
+float4 nearv(O i) : SV_Target { return NearAlong(i.uv, float2(0, hp.y), false); }
+float4 gather(O i) : SV_Target {
+    float4 own = a.SampleLevel(ps, i.uv, 0);
+    float R = dof.x, rown = abs(own.a) * R;
+    float r = max(rown, b.SampleLevel(ps, i.uv, 0).r * R);
+    if (r < 0.5) return float4(own.rgb, 0);
+    // taps spread evenly over the disc, a golden angle apart, about one per two half size pixels
+    int n = clamp(int(ceil(1.5708 * r * r)), 12, 96);
+    float3 sum = own.rgb;
+    float total = 1, front = 0;
+    [loop] for (int k = 0; k < n; k++) {
+        float f = sqrt((k + 0.5) / n), ang = k * 2.3999632;
+        float2 o = f * r * float2(cos(ang), sin(ang));
+        float4 t = a.SampleLevel(ls, i.uv + o * hp.xy, 0);
+        float reach = abs(t.a) * R, dist = f * r;
+        // nearer: its own disc spreads over this pixel; else no farther than this pixel's own blur, so what is in
+        // focus round a blurred pixel stays out of it
+        bool nearer = t.a < own.a - 0.02;
+        float w = saturate((nearer ? reach : min(reach, rown)) - dist + 1);
+        sum += t.rgb * w;
+        total += w;
+        if (nearer) front += w;
+    }
+    float cover = max(saturate(rown - 0.5), saturate(2 * front / total));
+    return float4(sum / total, cover);
+}
+float4 apply(O i) : SV_Target {
+    float4 sharp = a.Load(int3(int2(i.p.xy), 0));
+    float4 soft = b.SampleLevel(ls, i.uv, 0);
+    float k = d.SampleLevel(ls, float2(saturate(c.Load(int3(int2(i.p.xy), 0)).r), 0.5), 0).r;
+    return float4(lerp(sharp.rgb, soft.rgb, soft.a), k + sharp.a * (1 - k));
+}
+)";
 
 }  // namespace gpu

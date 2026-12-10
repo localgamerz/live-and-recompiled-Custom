@@ -76,7 +76,8 @@ struct PixelKey {
 // the corners, and the draw's stages are there as Texture2D tex0..tex3 with smp0..smp3. ps sees each stage's
 // PS_TEXTUREMODES mode as STAGE0_MODE..STAGE3_MODE, for a program whose draws set their stages up more than one way. field,
 // when set, hands a grid of floats its shaders read as Texture2D<float> xfield (t4) with SamplerState xfield_smp (s4),
-// linear and clamped; it is uploaded again when its version moves on. functions is HLSL at the top of its shaders,
+// linear (between levels too) and clamped (x wrapping where the field says so); it is uploaded again when its version
+// moves on, and entries with the same field share its image. functions is HLSL at the top of its shaders,
 // after the constants, for vs, ps and tess to call.
 // depth_alpha, when above 0, splits each of its draws that blends and writes depth in two: the color without the
 // depth write, then a depth pass (no color, no stencil) where the output's alpha reaches depth_alpha, so what blends
@@ -93,9 +94,12 @@ struct PixelKey {
 // coords runs in the pixel shader before the textures are fetched and may change tc0..tc3, which every stage then
 // reads by, whatever its kind; what it declares outside braces the later hooks see.
 struct ShadingField {
-    const float* data = nullptr;  // w x h, rows of w
+    const float* data = nullptr;  // w x h, rows of w; past it each further level's, halving (at least 1)
     uint32_t w = 0, h = 0;
     uint64_t version = 0;
+    uint32_t levels = 1;
+    const uint8_t* unorm = nullptr;  // in data's place: bytes, read as 0..1 (Vulkan only)
+    bool wrap_x = false;             // x wraps round rather than clamping (Vulkan only)
 };
 struct ProgramShading {
     const char* match = "";
@@ -154,6 +158,24 @@ struct ProgramShading {
     bool world_fog = false;
     // when set, read on each draw: xc.w = *level / 100 (a setting's percent, for its shaders to scale by)
     const uint32_t* level = nullptr;
+    // when set, read on each draw of an entry without top: xc.x = 1 while *flag holds, 0 otherwise (a setting's
+    // switch for part of its shading, which the F1 menu applies live)
+    const bool* flag = nullptr;
+    // when set, its pixel shaders' hooks (coords, pre, ps, post) see PS_VARIANT as what this returns for the draw's
+    // pixel key, 0 without: for shading meant for one combiner shape among the program's draws (a character's eyes)
+    uint32_t (*variant)(const PixelKey& k) = nullptr;
+    // when set, the entry takes the draws whose texture on stage texture_stage (0 unless set) has this pack key (pack::Key, tools/dump_textures.py's
+    // key column), before any entry by program, whatever vertex program they run or the fixed function on
+    // untransformed vertices (no screen quad): match is not read. A program's draws set o.x0 = o.pos (clip space)
+    // and o.x1 = 0, then run vs as usual; the fixed function's hand on o.x0 = the view space position (w 1) and
+    // o.x1 = the vertex's own position (w 1), then run fixed_vs (ip the input position, vp view space, cp clip
+    // space), which may change them, without vs. tess is not read. The pixel shader's hooks run as for any entry
+    uint64_t texture_key = 0;
+    const char* fixed_vs = "";
+    // when set, its draws that blend do so as premultiplied alpha (ONE, INV_SRC_ALPHA, add) whatever the title set,
+    // for a post that writes outc so: light added where alpha is 0, what lies behind covered by alpha (Vulkan only)
+    bool premultiplied = false;
+    uint8_t texture_stage = 0;
 };
 inline std::vector<ProgramShading> g_program_shading;  // filled before the title boots, unchanged after
 
@@ -162,9 +184,14 @@ inline std::vector<ProgramShading> g_program_shading;  // filled before the titl
 // works that alpha out on the CPU from the draw's combiners for each top byte of the depth, the least over the byte's
 // span and its neighbours', so no depth reads blurrier than it is; nothing when the alpha hangs on anything but the
 // depth and constants. FocusField hands the table to a g_program_shading entry's field: 256 x 1, read at u = the
-// host depth (0..1, as the depth buffer holds it), last frame's composite's, 0 throughout once two frames had none
-void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend);
+// host depth (0..1, as the depth buffer holds it), last frame's composite's, 0 throughout once two frames had none.
+// NoteDepthOfField returns true when the table is this composite's
+bool NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend);
 ShadingField FocusField();
+// FocusField as super fur reads it (over 0.9 blurred away): scaled up while the renderer draws the composite as a lens
+// blur (NoteSmoothDepthOfField, each frame it does), whose disc loses the strands at a quarter of the table's blur
+ShadingField HazeField();
+void NoteSmoothDepthOfField();
 // a depth of field composite in one of the last two frames
 bool DepthOfFieldLately();
 
@@ -191,11 +218,53 @@ struct ProgramWatch {
 };
 inline std::vector<ProgramWatch> g_program_watch;  // filled before the title boots, unchanged after
 
+// A game's look at the draws whose texture on a stage (0 unless set) has a pack key (ProgramShading::texture_key's), whatever vertex
+// program or fixed function draws them, on the render thread, as ProgramWatch's: seen gets each before it is drawn
+// (program 0 and hlsl null for the fixed function), with the input registers regs names of its first vertices; frame
+// runs at each present.
+struct TextureWatch {
+    uint64_t key = 0;
+    void (*seen)(const WatchedDraw&) = nullptr;
+    void (*frame)() = nullptr;
+    uint16_t regs = 1;
+    uint32_t vertices = 16;
+    const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
+    uint8_t stage = 0;
+};
+inline std::vector<TextureWatch> g_texture_watch;  // filled before the title boots, unchanged after
+
+// A game's effect over the 3D picture once its 3D is drawn (where the ambient occlusion goes: before the first 2D draw
+// onto the frame, or the frame's end), while *on holds and fill has something for it (Vulkan only, render thread,
+// each picture shown, frame interpolation's too). Two full screen passes of hlsl, its vertex shader "vs" (as
+// kOcclusionHlsl's) for both (no function of it may be called main, the name the compiler gives the entry): pixel
+// shader "volume" at half the frame's size into a float target (RGBA16F; at a quarter of it for an in-between
+// picture, in the target's corner: px.zw says), then "effect" at its size, writing the frame (its alpha kept as the
+// copy's), which reads the volume's result as t2. Both are drawn only within the box fill gives (the frame's pixels
+// outside it are left as they were, the volume's are stale). Both read the frame as it was
+// (t0, linear and clamped s0) and the depth buffer (t1, point s1). b1 holds the view's 20 floats as kOcclusionHlsl's
+// (px, frame, vp, pr, pr2; px.zw the volume's size), the camera's three rows (the level's space to view space,
+// ViewConstants::camera), then (the clock: ShadingClock's, a picture's own under frame interpolation; 0, 0, 0), then
+// fill's floats: fill writes up
+// to kWorldEffectFloats into p, given the camera rows and the 36 floats of b1 before its own (the view, to place
+// things on screen as the passes do), and returns how many, 0 for nothing this picture; it narrows rect (target
+// pixels x0, y0, x1, y1, the whole target as given) to the box outside which it changes nothing.
+constexpr uint32_t kWorldEffectFloats = 1500;
+struct WorldEffect {
+    const bool* on = nullptr;
+    const char* hlsl = "";
+    uint32_t (*fill)(float* p, const float (*camera)[4], const float* view, float rect[4]) = nullptr;
+    // when set, both passes read it as Texture3D t3 with a linear sampler repeating on every axis (s3): noise_size
+    // texels a side, one byte each (0..1), x fastest
+    const uint8_t* noise = nullptr;
+    uint32_t noise_size = 0;
+};
+inline WorldEffect g_world_effect;  // set before the title boots, unchanged after
+
 // A game's surfaces that blend over what lies under them without writing depth, while *on holds: a floor with the
 // reflection under it, whose depth is the reflection's to a depth of field that reads the depth buffer. takes gets
 // each draw that blends and tests depth but doesn't write it, with v0 at vertices spread over it (WatchedDraw's v[0])
-// and its tex_modes, the other fields unset; one it takes writes its depth after its color, where its output's alpha
-// reaches alpha.
+// and its tex_modes, and program (0 without a vertex program), the other fields unset; one it takes writes its depth
+// after its color, where its output's alpha reaches alpha.
 struct SurfaceDepthHook {
     const bool* on = nullptr;
     bool (*takes)(const WatchedDraw&) = nullptr;
@@ -297,8 +366,9 @@ struct FixedKey {
 FixedKey MakeFixedKey(const State& s);
 // motion: as VertexProgramHlsl's, the transform the picture before had in mwvp (after cp in b0); none for vertices
 // already on the screen
+// shading: a g_program_shading entry by texture_key (o.x0, o.x1 and its fixed_vs), 0 none
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {},
-                            bool motion = false);
+                            bool motion = false, uint32_t shading = 0);
 // motion: the motion pass's (not for a screen quad), which discards as the draw does and writes the pixel's motion
 // as two floats: where it was in the picture before less where it is, in UV units
 // discards false (motion only): the draw's shading left out, where the depth test alone says which pixels are its own

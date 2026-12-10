@@ -38,6 +38,7 @@
 // pause menu, the class and spawn choice: the mouse picks their items where the game drew them), nor in a three or
 // four player split screen, whose quarters each have a HUD of their own (the present interval byte 0x6C0268, 3 there).
 // The setting hud_split (display::g_hud_split) turns it off, as does XBE_HUD_SPLIT=0.
+#include "common/explosions.h"
 #include "common/display.h"
 #include "common/photo.h"
 #include "core/diag.h"
@@ -223,7 +224,7 @@ void Init() { SetFrameRate(g_frame_rate); }
 // rows 0..2 the level's x y z and row 3 the offset
 void SendCamera() {
     constexpr uint32_t kCamera = 0x84B868, kCameraView = 0x10;
-    if (!app::Get().motion_blur) return;
+    if (!app::Get().motion_blur && !explosions::g_on) return;  // the motion blur's and the explosions' (explosions.cpp)
     const uint32_t camera = kernel::R32(kCamera);
     if (!camera) return;
     std::array<std::array<float, 4>, 3> rows;
@@ -445,6 +446,17 @@ X86_FUNC(sub_002A7B60) {
         display::SetFrameRate(display::HighestFrameRate());
         LOGR("display: the Highest frame rate setting is now %u", display::g_frame_rate);
         app::SaveChanged();
+    }
+    // DLSS frame generation makes only so many pictures between the game's frames on this GPU (known once NGX has been
+    // asked, gpu::g_dlssg_between): a rate past that comes down to the most it makes, the setting shown as it runs
+    if (!display::FrameRateLocked() && app::Get().frame_generator == "dlss") {
+        const uint32_t between = uint32_t(gpu::g_dlssg_between.load());
+        if (between && display::g_frame_rate > (between + 1) * 60) {
+            display::SetFrameRate((between + 1) * 60);
+            LOGR("display: DLSS frame generation makes up to %u pictures between, the frame rate is now %u", between,
+                 display::g_frame_rate);
+            app::SaveChanged();
+        }
     }
     uint32_t rate = Rate();
     // the monitor changed: a setting past its most comes down to that (or back up)

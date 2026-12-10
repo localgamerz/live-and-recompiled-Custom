@@ -281,9 +281,9 @@ else()
     set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
         ${XBE_ROOT_DIR}/src/runtime/audio/sdl_audio.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 endif()
-# FSR 3.1's upscaler shaders (src/runtime/gpu/ffx, AMD's FidelityFX SDK, MIT) as text in the executable, each by its
-# path under ffx/ and ending in a 0: the Vulkan renderer compiles them with glslang when FSR 3.1 is first asked for
-# (gpu/fsr3.cpp)
+# FSR 3.1's upscaler and frame generation shaders (src/runtime/gpu/ffx, AMD's FidelityFX SDK, MIT) as text in the
+# executable, each by its path under ffx/ and ending in a 0: the Vulkan renderer compiles them with glslang when FSR 3.1
+# is first asked for (gpu/fsr3.cpp, gpu/fsr3_fg.cpp)
 set(XBE_FFX_DIR ${XBE_ROOT_DIR}/src/runtime/gpu/ffx)
 file(GLOB_RECURSE XBE_FFX_FILES CONFIGURE_DEPENDS ${XBE_FFX_DIR}/*.h ${XBE_FFX_DIR}/*.glsl)
 list(SORT XBE_FFX_FILES)
@@ -323,7 +323,7 @@ set(XBE_VULKAN_INCLUDES ${vulkan_headers_SOURCE_DIR}/include ${volk_SOURCE_DIR})
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_DEFINITIONS "ENABLE_HLSL;IMGUI_IMPL_VULKAN_USE_VOLK" COMPILE_OPTIONS -Wno-nullability-completeness)
-set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp PROPERTIES
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp PROPERTIES
@@ -374,13 +374,31 @@ function(add_xbe_image target xbe config partitions game_dir)
     set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
     # without the game only the tools are configured (tools/build.sh --store unpacks the package with setup-linux), and
     # assets/ changing configures again: the game's targets appear once the game is there
-    if(NOT EXISTS ${xbe_file})
+    # XBE_KIT_ONLY: a player kit without the game, for a build machine that has none (CI). The kit needs from the xbe
+    # only its SHA-1 (XBE_KIT_SHA1, set by the project) and image_symbols.h (addresses and layouts of XDK functions,
+    # committed in XBE_GAME_SRC); nothing else of the game's code is generated, so only the kit's targets build
+    set(kit_only OFF)
+    if(XBE_KIT_ONLY AND NOT EXISTS ${xbe_file})
+        if(NOT EXISTS ${XBE_GAME_SRC}/image_symbols.h OR NOT XBE_KIT_SHA1)
+            message(FATAL_ERROR "XBE_KIT_ONLY needs ${XBE_GAME_SRC}/image_symbols.h and XBE_KIT_SHA1")
+        endif()
+        set(kit_only ON)
+    endif()
+    if(kit_only)
+        file(MAKE_DIRECTORY ${GEN})
+        configure_file(${XBE_GAME_SRC}/image_symbols.h ${GEN}/image_symbols.h COPYONLY)
+        set(XBE_SHA1_FILE ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.sha1)
+        file(WRITE ${XBE_SHA1_FILE} "${XBE_KIT_SHA1}")
+        add_custom_target(recompile_${target})
+        message(STATUS "XBE_KIT_ONLY: no ${xbe}; the kit is built from ${XBE_GAME_SRC}/image_symbols.h")
+    elseif(NOT EXISTS ${xbe_file})
         message(WARNING "${xbe_file} is missing: only the tools are configured (xbe_recomp, xbe_symbols, setup). Put "
             "the game in assets/ (tools/build.sh --iso, --store or --game).")
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/assets)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets)
         return()
     endif()
+    if(NOT kit_only)
     set(XBE_SHA1_FILE ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.sha1)
     # the build's own recompiler, by its target: CMake only puts a target's path in a command itself when not cross
     # compiling, and a toolchain file setting CMAKE_SYSTEM_NAME counts as cross compiling even on that system
@@ -405,6 +423,7 @@ function(add_xbe_image target xbe config partitions game_dir)
         VERBATIM)
     add_custom_target(recompile_${target} DEPENDS ${GEN}/codegen.stamp)
     add_dependencies(recompile_${target} ${target}_xbe_sha1)
+    endif()
     set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE COMPILE_OPTIONS "${XBE_GEN_COMPILE_OPTIONS}")
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${XBE_GAME_SRC}/${game_dir}/*.cpp)
     # the xbe's SHA-1 in the executable: it checks the game it finds is the release it was made from
@@ -543,8 +562,11 @@ function(add_xbe_player_kit target title)
     set(files)
     set(copy_files)
     if(TARGET xbe_dlss)
-        get_filename_component(runtime_name ${XBE_DLSS_RUNTIME} NAME)
-        set(files files/${os}/$<TARGET_FILE_NAME:xbe_dlss> files/${os}/${runtime_name})
+        set(files files/${os}/$<TARGET_FILE_NAME:xbe_dlss>)
+        foreach(runtime ${XBE_DLSS_RUNTIME})
+            get_filename_component(runtime_name ${runtime} NAME)
+            list(APPEND files files/${os}/${runtime_name})
+        endforeach()
         set(copy_files COMMAND ${CMAKE_COMMAND} -E make_directory ${kit}/files/${os}
             COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:xbe_dlss> ${XBE_DLSS_RUNTIME} ${kit}/files/${os}/
             COMMAND ${CMAKE_COMMAND} -E copy ${XBE_DLSS_DIR}/LICENSE.txt ${pkg}/NVIDIA_RTX_SDKS_LICENSE.txt)
