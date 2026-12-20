@@ -54,9 +54,11 @@ protected:
                self.FullScreenPass(SmaaHlsl(2), "blend", destination, viewport,
                                    {self.In(source), self.In(post_weights_)}, params);
     }
-    bool PostWanted() const {
+    // SMAA, unless a temporal upscaler anti-aliases the picture itself (Backend::UpscalerOwnsAa, where there is one)
+    bool SmaaOn() { return app::Get().smaa && !BackendOwnsAa(Backend()); }
+    bool PostWanted() {
         const auto& set = app::Get();
-        return set.smaa || set.film_grain || set.chromatic_aberration ||
+        return SmaaOn() || set.film_grain || set.chromatic_aberration ||
                (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
                (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
     }
@@ -209,14 +211,15 @@ protected:
         Self& self = Backend();
         const auto& set = app::Get();
         const bool grade = set.film_grain || set.chromatic_aberration;
+        const bool smaa = SmaaOn();
         if (!occlusion_done_) ApplyOcclusion(target);
         Image* marks = OutlineMarks(target);
-        if (!set.smaa && !grade && !set.motion_blur && !marks) return;
+        if (!smaa && !grade && !set.motion_blur && !marks) return;
         Image* source = self.Snapshot(target);
         if (!source) return;
         // each effect reads what the one before wrote, the last writes the target
         if (set.motion_blur) {
-            if (!set.smaa && !grade && !marks) {
+            if (!smaa && !grade && !marks) {
                 if (ApplyMotion(*source, target, target)) self.MarkWritten(target);
                 return;
             }
@@ -224,14 +227,14 @@ protected:
                 source = &motion_blur_;
         }
         if (marks) {
-            if (!set.smaa && !grade) {
+            if (!smaa && !grade) {
                 if (ApplyOutline(*source, target, *marks, target)) self.MarkWritten(target);
                 return;
             }
             if (self.ScratchColor(outline_, target.w, target.h) && ApplyOutline(*source, outline_, *marks, target))
                 source = &outline_;
         }
-        if (set.smaa) {
+        if (smaa) {
             if (!grade) {
                 if (Smaa(*source, target)) self.MarkWritten(target);
                 return;
@@ -300,16 +303,19 @@ protected:
         ApplyPost(*target);
         self.KeepHdrWorld(*target);
     }
-    // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS)
+    // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS).
+    // already_scaled: the picture came out of an upscaler (MetalFX's) and is only a little smaller than the output:
+    // no second upscale pass, RCAS reads it through the linear sampler at the output's pixels (a bilinear step up,
+    // sharpened, in one pass)
     template <class Screen, class Viewport>
-    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport) {
+    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport, bool already_scaled = false) {
         Self& self = Backend();
         const auto& set = app::Get();
         const auto [screen_w, screen_h] = Self::ViewportSize(viewport);
         const uint32_t width = self.RenderSize(screen_w), height = self.RenderSize(screen_h);
         const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness / 100.0f : 1.0f;
         Image* source = &picture;
-        if (picture.w < width || picture.h < height) {
+        if (!already_scaled && (picture.w < width || picture.h < height)) {
             const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
             const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
             const float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,

@@ -663,8 +663,58 @@ float RichText(const char* text, float wrap_w, bool draw) {
 // saying so
 bool D3d11() { return gpu::g_d3d11.load(std::memory_order_relaxed) || gpu::g_opengl.load(std::memory_order_relaxed); }
 const char* NoVulkan() {
+    // Metal sets g_opengl too, for the rows it greys
+    if (gpu::g_metal.load(std::memory_order_relaxed)) return "hint_not_available_with_metal";
     return gpu::g_opengl.load(std::memory_order_relaxed) ? "hint_not_available_with_opengl"
                                                          : "hint_not_available_with_direct3d";
+}
+
+// the renderer setting as read at launch (gpu::CreateBackend): one picked since waits for a restart
+const std::string& StartRenderer() {
+    static const std::string r = app::Get().renderer;
+    return r;
+}
+// the renderer drawing this run, and the one a setting names (gpu::RendererName), as the menu names them
+const char* RunningRendererLabel() {
+    if (gpu::g_metal.load(std::memory_order_relaxed)) return "Metal";
+    if (gpu::g_d3d11.load(std::memory_order_relaxed)) return "Direct3D 11";
+    if (gpu::g_opengl.load(std::memory_order_relaxed)) return "OpenGL";
+    return "Vulkan";
+}
+const char* ChosenRendererLabel(const std::string& r) {
+#if defined(__APPLE__)
+    return r == "moltenvk" ? "Vulkan" : r == "opengl" ? "OpenGL" : "Metal";
+#else
+    return r == "opengl" ? "OpenGL" : r == "d3d11" ? "Direct3D 11" : "Vulkan";
+#endif
+}
+// a renderer picked in the menu that isn't running yet: the upscaling and frame generation rows list its choices, not
+// the running renderer's, none greyed by the running one's states (they say to restart)
+// (by the renderer the names start, an older settings file's "vulkan" being Metal on macOS)
+bool RendererPending() {
+    return std::strcmp(ChosenRendererLabel(app::Get().renderer), ChosenRendererLabel(StartRenderer())) != 0;
+}
+// the renderer whose choices those rows list: Metal's (MetalFX), Vulkan's (FSR 3, DLSS) or neither (OpenGL, D3D11)
+bool MetalRows() {
+    return RendererPending() ? std::strcmp(ChosenRendererLabel(app::Get().renderer), "Metal") == 0
+                             : gpu::g_metal.load(std::memory_order_relaxed);
+}
+bool VulkanRows() {
+    if (!RendererPending()) return !D3d11();
+    const std::string& r = app::Get().renderer;
+#if defined(__APPLE__)
+    return r == "moltenvk";  // the settings' other names are OpenGL there (gpu::RendererName)
+#else
+    return r != "opengl" && r != "d3d11";
+#endif
+}
+// why a Vulkan row can't run under the renderer picked
+const char* NoVulkanRows() {
+    if (!RendererPending()) return NoVulkan();
+    const std::string& r = app::Get().renderer;
+    return r == "metal" ? "hint_not_available_with_metal"
+           : r == "d3d11" ? "hint_not_available_with_direct3d"
+                          : "hint_not_available_with_opengl";
 }
 
 void Hint(const char* text, bool checkbox = false) {
@@ -1870,7 +1920,8 @@ void DrawAchievements() {
 // the step's setting, what to look for and the way on. Under HDR paper white, black level, gamma and the peak; else
 // black level and gamma
 void DrawCalibration(app::Settings& s) {
-    const bool hdr = s.hdr && gpu::HdrAvailable();
+    // macOS sets the SDR white and the peak itself: black level and gamma only
+    const bool hdr = s.hdr && gpu::HdrAvailable() && !gpu::g_metal.load(std::memory_order_relaxed);
     static constexpr uint32_t kSdr[] = {1, 2}, kHdr[] = {3, 1, 2, 4};
     const uint32_t* steps = hdr ? kHdr : kSdr;
     const int count = hdr ? 4 : 2;
@@ -2314,6 +2365,7 @@ void Draw(double fps) {
     }
 
     app::Settings& s = app::Get();
+    StartRenderer();  // read before the menu can change it
     static bool calibrated = false;  // the menu's window takes the focus back from the calibration
     if (g_calib_step.load() >= 0) {
         DrawCalibration(s);
@@ -2562,25 +2614,42 @@ void Draw(double fps) {
                     }
                     {
                         // read once at launch (gpu::CreateBackend, the window made for it); D3D11 on Windows alone
-#ifdef _WIN32
+#if defined(__APPLE__)
+                        // macOS: OpenGL, Vulkan through MoltenVK ("moltenvk") or Metal, the default (gpu::RendererName)
+                        static const char* const kRenderers[] = {"opengl", "moltenvk", "metal"};
+                        constexpr const char* kRendererHint = nullptr;
+#elif defined(_WIN32)
                         static const char* const kRenderers[] = {"vulkan", "d3d11", "opengl"};
                         constexpr const char* kRendererHint = "hint_vulkan_is_the_default_direct3d_opengl";
 #else
                         static const char* const kRenderers[] = {"vulkan", "opengl"};
                         constexpr const char* kRendererHint = "hint_vulkan_is_the_default_opengl";
 #endif
+#if defined(__APPLE__)
+                        int renderer = 2;  // a name not listed is Metal there
+#else
                         int renderer = 0;
+#endif
                         for (int i = 0; i < int(std::size(kRenderers)); i++)
                             if (s.renderer == kRenderers[i]) renderer = i;
-#ifdef _WIN32
+#if defined(__APPLE__)
+                        if (Segmented("renderer", &renderer, {"OpenGL", "Vulkan (MoltenVK)", "Metal"}))
+#elif defined(_WIN32)
                         if (Segmented("renderer", &renderer, {"Vulkan", "Direct3D 11", "OpenGL"}))
 #else
                         if (Segmented("renderer", &renderer, {"Vulkan", "OpenGL"}))
 #endif
                             s.renderer = kRenderers[renderer];
-                        Hint(kRendererHint);
-                        static const std::string start_renderer = s.renderer;
-                        if (s.renderer != start_renderer) WarningCard("hint_restart_the_game_for_this");
+                        if (kRendererHint) Hint(kRendererHint);
+                        if (RendererPending()) {
+                            WarningCard("hint_restart_the_game_for_this");
+                        } else if (const char* running = RunningRendererLabel();
+                                   std::strcmp(running, ChosenRendererLabel(s.renderer)) != 0) {
+                            // started with another (XBE_RENDERER, or a fallback): said, not silent
+                            char text[256];
+                            std::snprintf(text, sizeof text, T("hint_renderer_not_the_chosen"), running);
+                            WarningCard(text);
+                        }
                     }
 
                 }
@@ -2594,13 +2663,17 @@ void Draw(double fps) {
                         ImGui::EndDisabled();
                         Hint(can ? "hint_sends_the_picture_to_the"
                                  : "hint_the_display_or_desktop_offers", true);
+                        // macOS sets the SDR white (the display's brightness) and the display the peak: no sliders
+                        const bool system_levels = gpu::g_metal.load(std::memory_order_relaxed);
                         if (s.hdr) {
-                            DisplaySlider("paper_white_nits", &s.hdr_paper_white, app::kPaperWhiteMin,
-                                          app::kPaperWhiteMax, app::HdrPaperWhite());
-                            Hint("hint_how_bright_white_is_shown", true);
+                            if (!system_levels) {
+                                DisplaySlider("paper_white_nits", &s.hdr_paper_white, app::kPaperWhiteMin,
+                                              app::kPaperWhiteMax, app::HdrPaperWhite());
+                                Hint("hint_how_bright_white_is_shown", true);
+                            }
                             SettingSlider("highlights", &s.hdr_highlights);
                             Hint("hint_makes_the_brightest_parts_of", true);
-                            if (s.hdr_highlights) {
+                            if (s.hdr_highlights && !system_levels) {
                                 DisplaySlider("peak_brightness_nits", &s.hdr_peak, app::kPeakMin, app::kPeakMax,
                                               app::HdrPeak());
                                 Hint("hint_how_bright_the_brightest_highlights", true);
@@ -2612,10 +2685,12 @@ void Draw(double fps) {
                     SettingSlider("brightness", &s.brightness);
                     Hint("hint_raises_or_lowers_the_black", true);
                     Beside("display_calibration");
-                    ImGui::BeginDisabled(D3d11());
+                    // the test patterns are Vulkan's and Metal's
+                    const bool no_patterns = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_patterns);
                     if (ImGui::Button(T("calibrate_display"))) g_calib_step.store(0);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_test_patterns_for_brightness_and", true);
+                    Hint(no_patterns ? NoVulkan() : "hint_test_patterns_for_brightness_and", true);
                 }
 
                 if (Section("frame_rate")) {
@@ -2654,25 +2729,47 @@ void Draw(double fps) {
                     // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
                     // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the
                     // Vulkan renderer
-                    if (app::Get().frame_generation > 1) {
+                    // (a renderer picked and not running yet: its choices, none greyed, the hint saying to restart)
+                    const bool fg_pending = RendererPending();
+                    if (app::Get().frame_generation > 1 && MetalRows()) {
+                        // the Metal renderer's: its own draw again, or MetalFX's, which makes the one picture between
+                        // (120 FPS from the game's 60) on macOS 26
+                        const int mstate = fg_pending ? 1 : gpu::g_mfx_fg_state.load();
+                        const bool mfits = app::Get().frame_generation == 2;
+                        int mgen = s.frame_generator == "metalfx" ? 1 : 0;
+                        const bool mruns = mstate == 1 && mfits;
+                        const char* mlabel = mstate == 3 ? "generator_metalfx_unavailable" : "generator_metalfx";
+                        if (Segmented("frame_generation", &mgen, {"generator_game", mlabel}, !mruns && mgen != 1 ? 2u : 0u))
+                            s.frame_generator = mgen == 1 ? "metalfx" : "game";
+                        Hint(mgen == 1 ? (fg_pending  ? "hint_restart_the_game_for_this"
+                                          : mstate == 2 ? "hint_generator_metalfx_failed"
+                                          : !mfits    ? "hint_generator_metalfx_limit"
+                                                      : "hint_generator_metalfx")
+                                       : "hint_generator_game", true);
+                    } else if (app::Get().frame_generation > 1) {
                         int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
                         // FSR 3 makes up to three pictures between the game's frames (2x to 4x), and only in the
                         // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
                         // kept, the game's drawing again meanwhile)
                         const int fg_state = gpu::g_fsr3_fg_state.load();
-                        const bool fsr_runs = fg_state == 1 && !D3d11();
+                        const bool vk = VulkanRows();
+                        const bool fsr_runs = fg_pending ? vk : fg_state == 1 && !D3d11();
                         // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game), and
                         // makes as many pictures between as the GPU allows (known once NGX has been asked)
                         const int dg_state = gpu::g_dlssg_state.load();
                         const int dg_between = gpu::g_dlssg_between.load();
                         const bool dlss_fits = dg_between == 0 || int(app::Get().frame_generation) - 1 <= dg_between;
-                        const bool dlss_runs = dg_state == 1 && !D3d11() && dlss_fits;
+#if defined(__APPLE__)
+                        const bool dlss_runs = !fg_pending && dg_state == 1 && !D3d11() && dlss_fits;
+#else
+                        const bool dlss_runs = fg_pending ? vk : dg_state == 1 && !D3d11() && dlss_fits;
+#endif
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
                         // greyed, DLSS says why in parentheses
                         char dlss_name[64];
                         const char* dlss_label = "generator_dlss";
                         if (!dlss_runs && gen != 2) {
-                            if (D3d11()) {
+                            if (!vk) {
                                 dlss_label = "generator_dlss_vulkan";
                             } else if (dg_state != 1) {
                                 dlss_label = "generator_dlss_unavailable";
@@ -2683,7 +2780,8 @@ void Draw(double fps) {
                         }
                         if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", dlss_label}, greyed))
                             s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
-                        Hint(gen == 2   ? (D3d11()           ? NoVulkan()
+                        Hint(gen != 0 && fg_pending ? (vk ? "hint_restart_the_game_for_this" : NoVulkanRows())
+                             : gen == 2 ? (D3d11()           ? NoVulkan()
                                            : !dlss_fits      ? "hint_generator_dlss_limit"
                                            : dg_state == 1   ? "hint_generator_dlss"
                                                              : "hint_generator_dlss_failed")
@@ -2717,24 +2815,55 @@ void Draw(double fps) {
                 // the picture's size and what rebuilds it; hoisted so the quality section sees what runs even folded
                 const int dlss_state = gpu::g_dlss_state.load();
                 const int fsr3_state = gpu::g_fsr3_state.load();
-                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.fsr ? 1 : 0;
+                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
                 bool dlss = pick == 3;
                 bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                // MetalFX's temporal scaler chosen (and not failed): it anti-aliases and sets the render size. From the
+                // setting, so the rows follow a change at once (the renderer's flags wait for a frame shown)
+                const auto metalfx_temporal = [&] {
+                    return MetalRows() && pick == 5 && !gpu::g_metalfx_temporal_failed.load(std::memory_order_relaxed);
+                };
                 if (Section("upscaling_and_sharpening")) {
                     // Upscaling, one setting: none, FSR 1.0 (app::Settings::fsr, over the render size), or FSR 3.1 or
                     // DLSS (app::Settings::upscaler), which set the render size themselves. A choice the GPU or
                     // renderer can't run is greyed out unless it is the one chosen (so it can be left); a renderer
                     // without either (D3D11, OpenGL) draws as if none were chosen, the setting kept, their rows left
                     // out. The hint says what the choice does, or why it can't
-                    const uint32_t greyed = (pick != 3 && dlss_state != 1 ? 8u : 0u) |
-                                            (pick != 2 && (fsr3_state != 1 || D3d11()) ? 4u : 0u);
-                    if (Segmented("upscaling", &pick,
-                                  {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed)) {
-                        s.upscaler = pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
+                    // A renderer picked and not running yet lists its own choices, greyed only where it has none (DLSS
+                    // on macOS), the hint saying to restart
+                    const bool up_pending = RendererPending();
+                    const bool vk = VulkanRows();
+#if defined(__APPLE__)
+                    const bool dlss_can = !up_pending && dlss_state == 1;
+#else
+                    const bool dlss_can = up_pending ? vk : dlss_state == 1;
+#endif
+                    const bool fsr3_can = up_pending ? vk : fsr3_state == 1 && !D3d11();
+                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u);
+                    // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
+                    const bool metalfx = MetalRows();
+                    // Metal lists neither FSR 3.1 nor DLSS (not there); its row maps back to pick's values
+                    bool picked = false;
+                    if (metalfx) {
+                        static constexpr int kMetalPicks[] = {0, 1, 4, 5};
+                        int mi = 0;
+                        for (int i = 0; i < 4; i++)
+                            if (kMetalPicks[i] == pick) mi = i;
+                        picked = Segmented("upscaling", &mi,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_metalfx", "upscaler_metalfx_temporal"});
+                        if (picked) pick = kMetalPicks[mi];
+                    } else {
+                        picked = Segmented("upscaling", &pick,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed);
+                    }
+                    if (picked) {
+                        s.upscaler = pick == 5 ? "metalfx_temporal" : pick == 4 ? "metalfx" : pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
                         s.fsr = pick == 1;
                     }
                     const char* why = nullptr;
-                    if (pick == 3)
+                    if (up_pending && pick >= 2)
+                        why = (pick == 2 || pick == 3) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
+                    else if (pick == 3)
                         why = dlss_state == 4   ? NoVulkan()
                               : dlss_state == 3 ? "hint_the_dlss_files_aren_t"
                               : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
@@ -2745,6 +2874,10 @@ void Draw(double fps) {
                               : fsr3_state == 2   ? "hint_fsr_3_failed_to_start"
                               : fsr3_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
                                                   : "hint_fsr_3_needs_more_of_the_gpu";
+                    else if (pick == 4)
+                        why = "hint_metalfx_spatial";
+                    else if (pick == 5)
+                        why = "hint_metalfx_temporal";
                     else if (pick == 1)
                         why = "hint_amd_fidelityfx_super_resolution_edge";
                     else
@@ -2793,10 +2926,30 @@ void Draw(double fps) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
                         }
+                    } else if (!RendererPending() && metalfx_temporal()) {
+                        // MetalFX's temporal scaler (its upscaler, or MetalFX frame generation, which runs on it):
+                        // the screen its output, the quality the render size under it, as FSR 3's
+                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
+                        if (Segmented("metalfx_quality", &quality,
+                                      {"native_aa", "quality", "balanced", "performance", "ultra_performance", "custom"}))
+                            s.upscaler_quality = uint32_t(quality);
+                        Hint("hint_how_many_pixels_metalfx_renders", quality != 5);
+                        if (quality == 5) {  // Custom: the render size's share, past the modes' too
+                            SettingSlider("render", &s.upscaler_percent);
+                            Hint("hint_the_size_the_game_is", true);
+                        }
+                        SettingSlider("fsr_sharpness", &s.fsr_sharpness);
+                        Hint("hint_how_strongly_the_upscaled_picture");
+                        SettingSlider("fur_sharpness", &s.fur_sharpness);
+                        Hint("hint_how_much_of_fsr_s", true);
                     } else {
-                        SettingSlider("render", &s.render_percent);
+                        // a Retina screen tops out at 100 % (RenderPercentMax), a larger size kept from before brought down
+                        const uint32_t render_max = app::RenderPercentMax();
+                        if (s.render_percent > render_max) s.render_percent = render_max;
+                        Slider("render", &s.render_percent, uint32_t(app::SettingAt(&s.render_percent).min), render_max,
+                               std::min(app::RenderPercentDefault(), render_max));
                         Hint("hint_the_size_the_game_is", pick != 1);
-                        if (pick == 1) {
+                        if (pick == 1 || pick == 4 || pick == 5) {
                             SettingSlider("fsr_sharpness", &s.fsr_sharpness);
                             Hint("hint_how_strongly_the_upscaled_picture");
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
@@ -2818,7 +2971,8 @@ void Draw(double fps) {
                     constexpr uint32_t kAa[] = {0, 1, 2, 4, 8};  // 0 off, 1 SMAA, else MSAA samples
                     // DLSS anti-aliases the picture itself: the choice is kept for when it is off
                     int aa = s.smaa ? 1 : s.msaa >= 8 ? 4 : s.msaa >= 4 ? 3 : s.msaa >= 2 ? 2 : 0;
-                    ImGui::BeginDisabled(dlss || fsr3_runs);
+                    const bool metalfx_aa = metalfx_temporal();
+                    ImGui::BeginDisabled(dlss || fsr3_runs || metalfx_aa);
                     if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"})) {
                         s.smaa = aa == 1;
                         s.msaa = aa >= 2 ? kAa[aa] : 1;
@@ -2826,6 +2980,7 @@ void Draw(double fps) {
                     ImGui::EndDisabled();
                     Hint(fsr3_runs ? "hint_fsr_3_anti_aliases_the_picture"
                          : dlss    ? "hint_dlss_anti_aliases_the_picture"
+                         : metalfx_aa ? "hint_metalfx_anti_aliases_the_picture"
                                    : "hint_smooths_jagged_edges_smaa_is",
                          true);
                 }
@@ -2847,10 +3002,12 @@ void Draw(double fps) {
                     Hint("hint_how_strong_the_game_s_glow");
                     SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
-                    ImGui::BeginDisabled(D3d11());
+                    // Vulkan's and Metal's
+                    const bool no_lens_blur = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_lens_blur);
                     Check("smooth_depth_of_field", &s.smooth_depth_of_field);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
+                    Hint(no_lens_blur ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
                 }
 
                 if (Section("lighting")) {
@@ -2886,7 +3043,7 @@ void Draw(double fps) {
                     ImGui::BeginDisabled(!smoother);
                     Check("smooth_baked_shadows", &s.smooth_lightmaps);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_straightens_the_jagged_edges_of", true);
+                    Hint(D3d11() && !smoother ? NoVulkan() : "hint_straightens_the_jagged_edges_of", true);
                     if (s.smooth_lightmaps && smoother) {
                         SettingSlider("baked_shadow_smoothing", &s.lightmap_smoothing);
                         Hint("hint_how_far_along_an_edge", true);
@@ -2898,10 +3055,12 @@ void Draw(double fps) {
                             s.lightmap_size = kSizes[size];
                         Hint("hint_the_largest_a_smoothed_shadow", true);
                     }
-                    ImGui::BeginDisabled(D3d11());
+                    // silhouettes made larger: Vulkan's and Metal's
+                    const bool no_silhouettes = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_silhouettes);
                     Check("smooth_character_shadows", &s.smooth_character_shadows);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_shadows_under_characters", true);
+                    Hint(no_silhouettes ? NoVulkan() : "hint_draws_the_shadows_under_characters", true);
                     int fog = int(s.fog);
                     if (Segmented("fog", &fog, {"enabled", "disabled", "tint_only"})) s.fog = app::Fog(fog);
                     Hint("hint_disabled_clears_the_haze_over", true);
@@ -3040,11 +3199,12 @@ void Draw(double fps) {
                     Hint("hint_solid_lasers", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
-                    // the redrawn pictures are bound by the Vulkan renderer alone (gpu::Replacement)
-                    ImGui::BeginDisabled(D3d11());
+                    // the redrawn pictures are bound by the Vulkan and Metal renderers (gpu::Replacement)
+                    const bool no_replacements = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_replacements);
                     Check("redrawn_hud", &hud_art::g_on);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
+                    Hint(no_replacements ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
                 }
                 end_tab();
             }
@@ -3071,17 +3231,19 @@ void Draw(double fps) {
                 }
 
                 if (Section("fonts")) {
-                    ImGui::BeginDisabled(D3d11());
+                    // the atlases are bound by the Vulkan and Metal renderers (gpu::FontAtlas)
+                    const bool no_fonts = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_fonts);
                     Check("hq_title_font", &game_fonts::g_title);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_hq_title_font", true);
+                    Hint(no_fonts ? NoVulkan() : "hint_hq_title_font", true);
                     // off and greyed out without Trebuchet, the setting kept
                     const bool installed = game_fonts::TextInstalled();
                     bool text = installed && game_fonts::g_text;
-                    ImGui::BeginDisabled(D3d11() || !installed);
+                    ImGui::BeginDisabled(no_fonts || !installed);
                     if (Check("hq_text_font", &text)) game_fonts::g_text = text;
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : installed ? "hint_hq_text_font" : "hint_trebuchet_missing", true);
+                    Hint(no_fonts ? NoVulkan() : installed ? "hint_hq_text_font" : "hint_trebuchet_missing", true);
                 }
 
                 if (Section("gameplay")) {
@@ -3117,11 +3279,12 @@ void Draw(double fps) {
                 }
 
                 if (Section("conker_colors")) {
-                    ImGui::BeginDisabled(D3d11());
+                    const bool no_colors = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_colors);
                     Check("custom_colors", &conker_colors::g_on);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_conker_colors", true);
-                    if (conker_colors::g_on && !D3d11()) {
+                    Hint(no_colors ? NoVulkan() : "hint_conker_colors", true);
+                    if (conker_colors::g_on && !no_colors) {
                         using conker_colors::Part;
                         ConkerColorTable({
                             {"conker_clothing", {{"conker_hoodie", Part::kHoodie},
@@ -3704,6 +3867,11 @@ bool Welcome() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are drawn below, as the segments' track has
         if (ImGui::Button(T("start"), ImVec2(-FLT_MIN, std::round(ImGui::GetFrameHeight() * 1.3f))) && start_at < 0.0) {
             presets::Apply(preset);
+            // a Retina screen starts at its points' size, upscaled (the Metal renderer's start-up skips it here)
+            if (app::PixelDensity() >= 1.5f) {
+                app::ApplyRetinaDefault(gpu::g_metal.load(std::memory_order_relaxed));
+                s.retina_default_done = true;
+            }
             display::SetFrameRate(std::min(kRates[rate], display::MostFrameRate()));
             s.aspect = shape == 1 ? "4:3" : "auto";
             fur::g_strands = fur_tech == 1;

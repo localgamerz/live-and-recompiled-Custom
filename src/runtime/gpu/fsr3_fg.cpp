@@ -109,7 +109,10 @@ constexpr const char* kPreamble =
 constexpr uint32_t kBindSampler = 30;
 
 // the frame interpolation callbacks header with two declarations changed: the output's format given (AMD's leaves it
-// to shaderStorageImageWriteWithoutFormat) and the sampler's binding within a push descriptor set's reach
+// to shaderStorageImageWriteWithoutFormat) and the sampler's binding within a push descriptor set's reach. And the
+// inpainting pyramid's levels write-only but mip 5, the one SPD reads back: the loader's switch over all 13 (kept, the
+// optimizer being off) made each a read_write texture in Metal, and MoltenVK's pipeline of the game vector field
+// pyramid failed (-3) on macOS
 const std::string* PatchedFi() {
     static const std::string text = [] {
         const SourceFile* f = FindSource("frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h");
@@ -128,6 +131,21 @@ const std::string* PatchedFi() {
             }
             s.replace(at, std::strlen(from), to);
         }
+        // every level's declaration but mip 5's (coherent) uniform image2D
+        const std::string decl = "rgba16f)           uniform image2D  rw_inpainting_pyramid";
+        const std::string wo = "rgba16f) writeonly uniform image2D  rw_inpainting_pyramid";
+        int n = 0;
+        for (size_t at = s.find(decl); at != std::string::npos; at = s.find(decl, at + wo.size()), n++)
+            s.replace(at, decl.size(), wo);
+        const std::string loads = "        LOAD(0);\n        LOAD(1);\n        LOAD(2);\n        LOAD(3);\n        LOAD(4);\n"
+                                  "        LOAD(5);\n        LOAD(6);\n        LOAD(7);\n        LOAD(8);\n        LOAD(9);\n"
+                                  "        LOAD(10);\n        LOAD(11);\n        LOAD(12);\n";
+        const size_t at = s.find(loads);
+        if (n != 12 || at == std::string::npos) {
+            LOGE("fsr3 frame generation: the callbacks header's inpainting pyramid isn't as expected (%d levels)", n);
+            return std::string();
+        }
+        s.replace(at, loads.size(), "        LOAD(5);\n");
         return s;
     }();
     return text.empty() ? nullptr : &text;
@@ -153,6 +171,7 @@ private:
                 if (!p) return nullptr;
                 return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             }
+            if (const std::string* p = PatchedShared(path)) return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             return new IncludeResult(f->path, f->text, f->size, nullptr);
         }
         return nullptr;
@@ -513,6 +532,8 @@ struct FrameGenerator::State {
 
     // a pass recorded with these bindings (a name it declares and slots lack is left to the validation layer: the
     // dummy image stands in for a sampled one)
+    Timer timer;  // Run's Generate's, for the passes it dispatches
+
     bool Dispatch(VkCommandBuffer cmd, Pass pass, const Slots& slots, uint32_t x, uint32_t y, uint32_t z = 1) {
         const std::vector<Binding>& bs = binds[pass];
         std::array<VkDescriptorImageInfo, 40> images{};
@@ -560,7 +581,9 @@ struct FrameGenerator::State {
         n++;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[pass]);
         vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[pass], 0, n, writes.data());
+        timer(kPasses[pass].label);
         vkCmdDispatch(cmd, std::max(x, 1u), std::max(y, 1u), std::max(z, 1u));
+        timer(nullptr);
         // the next pass reads what this one wrote
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -748,6 +771,7 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
         g.current.height != s.dh || g.previous.width != s.dw || g.previous.height != s.dh ||
         g.count < 1 || g.count > kMaxBetween)
         return false;
+    s.timer = g.timer;
     for (uint32_t k = 0; k < g.count; k++)
         if (g.output[k].width != s.dw || g.output[k].height != s.dh) return false;
     const uint32_t rw = s.rw, rh = s.rh, dw = s.dw, dh = s.dh;

@@ -1,5 +1,6 @@
 // the settings file in ConfigDir
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -218,8 +219,66 @@ Scale RenderScale(uint32_t guest_width, uint32_t guest_height) {
     const float aspect = FrameAspect();
     const float w = std::min(float(m.width), float(m.height) * aspect);
     const float h = w / aspect;
-    const float k = Get().render_percent / 100.0f;
+    const float k = RenderPercent() / 100.0f;
     return {std::max(w * k / guest_width, 0.1f), std::max(h * k / guest_height, 0.1f)};
+}
+
+float ResolutionShare() {
+    const Settings& s = Get();
+    if (s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
+    const Mode desk = Desktop();
+    if (!desk.width || !desk.height) return 1.0f;
+    // the frame letterboxed in each, as the renderers place it: the chosen mode's height over the desktop's. The
+    // setting counts pixels; the desktop mode, on a Retina screen, points: its pixels are the points times the
+    // window's pixel density (1800x1125 on a 1512x982 desktop at 2x is 1800 of its 3024 pixels across, not all of
+    // them, as the points' share clamped it to)
+    float density = 1.0f;
+#ifdef __APPLE__
+    if (const float d = PixelDensity(); d >= 1.5f) density = d;
+#endif
+    const float aspect = FrameAspect();
+    const float chosen = std::min(float(s.height), float(s.width) / aspect);
+    const float desktop = std::min(float(desk.height), float(desk.width) / aspect) * density;
+    return std::clamp(chosen / desktop, 0.1f, 1.0f);
+}
+
+uint32_t RenderPercentMax() {
+#ifdef __APPLE__
+    if (PixelDensity() >= 1.5f) return 100;
+#endif
+    return uint32_t(SettingAt(&Get().render_percent).max);
+}
+
+uint32_t RenderPercent() { return std::min(Get().render_percent, RenderPercentMax()); }
+
+uint32_t RenderPercentDefault() {
+    const Setting& setting = SettingAt(&Get().render_percent);
+#ifdef __APPLE__
+    if (const float d = PixelDensity(); d >= 1.5f)
+        return std::clamp(uint32_t(std::lround(100.0f / d)), uint32_t(setting.min), 100u);
+#endif
+    return uint32_t(std::get<int64_t>(setting.def.v));
+}
+
+bool ApplyRetinaDefault(bool metal) {
+#ifdef __APPLE__
+    Settings& s = Get();
+    const float density = PixelDensity();
+    if (density < 1.5f || s.render_percent != 100 || s.upscaler != "off") return false;
+    s.render_percent = RenderPercentDefault();
+    if (metal) {
+        s.upscaler = "metalfx";
+        s.fsr = false;
+    } else {
+        s.fsr = true;
+    }
+    LOGR("Retina screen (%.1f pixels a point): render size %u %%, %s upscaling, as a default", density,
+         s.render_percent, metal ? "MetalFX" : "FSR 1.0");
+    return true;
+#else
+    (void)metal;
+    return false;
+#endif
 }
 
 }  // namespace app

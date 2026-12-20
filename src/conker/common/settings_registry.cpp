@@ -54,7 +54,11 @@ std::span<const app::Setting> Registry() {
         {"height", &s.height, 0, kNo},
         {"aspect", &s.aspect, "auto", kNo},
         {"gpu", &s.gpu, "", kNo},
+#ifdef __APPLE__
+        {"renderer", &s.renderer, "metal", kNo},  // gpu::RendererName: "opengl", "moltenvk" or Metal
+#else
         {"renderer", &s.renderer, "vulkan", kNo},
+#endif
 
         // tone and calibration
         {"hdr", &s.hdr, false, kNo},
@@ -79,6 +83,7 @@ std::span<const app::Setting> Registry() {
         {"upscaler", &s.upscaler, "off", {"off", "off", "off", "off"}},
         Setting{"upscaler_quality", &s.upscaler_quality, 1, kNo}.Range(0, 5),
         Setting{"upscaler_percent", &s.upscaler_percent, 33, kNo}.Range(10, 100),
+        {"retina_default_done", &s.retina_default_done, false, kNo},
         Setting{"dlss_network", &s.dlss_network, 0, kNo}.Range(0, 2),
         Setting{"dlss_sharpness", &s.dlss_sharpness, 0, kNo}.Range(0, 100),
         {"fsr", &s.fsr, false, {false, false, true, true}},

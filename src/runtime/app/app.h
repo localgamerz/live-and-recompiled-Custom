@@ -43,10 +43,13 @@ struct Settings {
     // a temporal upscaler over the frame's pictures, which then sets the render size itself: "off", "dlss" (an NVIDIA
     // RTX GPU, with the DLSS module beside the game) or "fsr3" (AMD FSR 3.1, any GPU the Vulkan renderer runs it on);
     // its quality, XbeDlssQuality (gpu/dlss.h), FSR 3.1's modes in the same order with native AA for DLAA, then 5
-    // Custom: the render size upscaler_percent % of the output's each way
+    // Custom: the render size upscaler_percent % of the output's each way. MetalFX's temporal scaler (the Metal renderer's
+    // "metalfx_temporal", and its frame generation) takes the same quality
     std::string upscaler{};
     uint32_t upscaler_quality{};
     uint32_t upscaler_percent{};
+    // the Metal renderer's Retina default (MetalBackend::RetinaDefault) has been applied, once: a size picked after it stays
+    bool retina_default_done{};
     // the network DLSS runs: 0 the one recommended for the GPU (gpu::DlssCnn), 1 the transformer, 2 the CNN
     uint32_t dlss_network{};
     // RCAS (FSR 1's sharpening) over DLSS's or FSR 3.1's picture, in % (0 off); fsr_sharpness is FSR 1's own
@@ -205,6 +208,20 @@ struct Scale {
     float x, y;
 };
 Scale RenderScale(uint32_t guest_width, uint32_t guest_height);
+// borderless with a resolution set: the window covers the desktop, and the picture is made at the resolution's size,
+// this share of the window's picture each way, then stretched to it (as a fullscreen mode change has the display do).
+// 1 otherwise (fullscreen's window is the mode's size, windowed's its own)
+float ResolutionShare();
+// the render size's share of the shown size, render_percent as the renderer uses it: on a Retina screen (macOS, 2
+// pixels a point) at most 100 %, the screen's own pixels already being 4 times its points'
+uint32_t RenderPercent();
+uint32_t RenderPercentMax();
+// the render size a screen starts at: on a Retina screen its points' share of its pixels (50 % at 2 pixels a point),
+// the least that still draws a pixel for each point; elsewhere the setting's default
+uint32_t RenderPercentDefault();
+// on a Retina screen with the render size at 100 % and no upscaler but FSR 1.0: the size to RenderPercentDefault and
+// the picture brought to the window by MetalFX's spatial scaler (metal) or FSR 1.0. False where nothing changed
+bool ApplyRetinaDefault(bool metal);
 // the display shape the aspect setting asks for, width over height: with "auto" the output's own
 float Aspect();
 // the display is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
@@ -296,7 +313,14 @@ uint64_t GpuDriverVersion(uint32_t vendor, uint32_t device);
 // its size in pixels, and ImGui's platform frame; any thread
 std::vector<const char*> VulkanExtensions();
 bool VulkanSurface(void* instance, void* surface);
+// the window's CAMetalLayer for the Metal renderer (macOS; the view made on the main thread), null elsewhere or on failure
+void* MetalLayer();
+// the Vulkan library SDL loaded for the window: its vkGetInstanceProcAddr (macOS: MoltenVK, bundled beside the game),
+// null for the system's loader
+void* VulkanLoaderProc();
 void PixelSize(uint32_t& w, uint32_t& h);
+// the window's pixels a point each way: 2 on a Retina screen (macOS), 1 on most others; 0 with no window
+float PixelDensity();
 void UiNewFrame();
 // any thread, before handing the window over to a relaunched instance (kernel::Relaunch): losing the focus to it no
 // longer minimizes an exclusive fullscreen window, which would give the desktop's mode back for the new one's start

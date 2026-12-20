@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "app/app.h"
@@ -30,6 +31,7 @@ protected:
         TexInfo info[4]{};
         bool is_rt[4]{}, exact[4]{};
         float scale[4] = {1, 1, 1, 1}, wide[4]{};
+        float box[4]{};  // console texels each wide read's taps average, 0 for the glow chain's 3
         Image* images[4]{};
     };
 
@@ -120,6 +122,7 @@ protected:
         const uint32_t sampled = SampledStages(s);
         for (int i = 0; i < 4; i++) {
             Image* tx = self.Texture(s, i, t.info[i], t.is_rt[i], ((sampled >> i) & 1) != 0);
+            if (tx && !tx->depth && tx == fur_glow_rt_ && fur_glow_frame_ == self.frame_) t.info[i].flags |= kTexFurGlow;
             if (tx && (tx == rt || tx == ds)) tx = self.Snapshot(*tx);
             t.images[i] = tx;
             if (tx) views[i] = Self::In(*tx);
@@ -135,6 +138,11 @@ protected:
                 }
             }
         }
+        // kTexFurGlow: only the glow gather's frame, stage 0 beside a depth buffer's bytes on stage 1
+        for (int i = 0; i < 4; i++)
+            if (i != 0 || !(t.info[1].flags & kTexDepthBytes)) t.info[i].flags &= uint8_t(~kTexFurGlow);
+        // a backend's own reads (Metal's shadow silhouettes, made larger than the render scale)
+        if constexpr (requires { self.NoteStageReads(s, rt, t); }) self.NoteStageReads(s, rt, t);
     }
     // the alpha above which a blended draw puts its depth in with a pass of its own after the color, 0 for none
     float DepthPassAlpha(const State& s, uint32_t start, uint32_t count, const uint8_t* indices, const Image* ds,
@@ -145,14 +153,31 @@ protected:
         if (!depth_write && SurfaceDepth(s, start, count, indices)) return g_surface_depth.alpha;
         return 0;
     }
+    // the fog constants of the last draw with the chip's fog on, kept for the frame after; zero once a frame had none
+    // (each backend's Present calls this)
+    void RollWorldFog() {
+        if (!std::exchange(world_fog_seen_, false)) std::memset(world_fog_, 0, sizeof(world_fog_));
+    }
+    float world_fog_[4] = {};
+    bool world_fog_seen_ = false;
+    // the target a ProgramShading::glow_capped draw last wrote alpha into, and the frame_ it did (kTexFurGlow)
+    const Image* fur_glow_rt_ = nullptr;
+    uint64_t fur_glow_frame_ = UINT64_MAX;
     void FillDrawConstants(const State& s, const Assembled& a, const ShaderChoice& sh, const PixelKey& pk,
                            StageTextures& t, const Image& target, bool sprite, DrawConstants& c) {
         const GuestExtent extent = target.guest;
         FillSurfaceConstants(s, extent, c);
-        if (app::Get().fog != app::Fog::Disabled) FillFogConstants(s, sh.prog, c);
+        const bool fog_factor = app::Get().fog != app::Fog::Disabled;
+        if (fog_factor) FillFogConstants(s, sh.prog, c);
+        // draws with no fog of their own (ProgramShading::world_fog: distant grass) take the last fogged draw's
+        if (c.fog[3] >= 4 && s.chip_fog) {
+            std::memcpy(world_fog_, c.fog, sizeof(world_fog_));
+            world_fog_seen_ = true;
+        } else if (sh.shading && g_program_shading[sh.shading - 1].world_fog && c.fog[3] == 0 && fog_factor) {
+            std::memcpy(c.fog, world_fog_, sizeof(world_fog_));
+        }
         FillCombinerConstants(s, c);
-        static constexpr float kGlowBoxes[4] = {};  // every wide read the glow chain's shrink
-        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, kGlowBoxes, c);
+        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, t.box, c);
         if (sh.shading) FillShadingConstants(s, sh.shading, c);
         if (!sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes)) {
             PsoKey blend_key{};
@@ -240,12 +265,19 @@ protected:
         self.last_vsc_valid_ = self.VertexConstants(s.vsc.data(), sizeof(s.vsc.v));
     }
     // what a draw leaves: the HUD's bars, and its targets written
-    void FinishDraw(const State& s, Image* rt, Image* ds, Image* color_target, const Image& target, bool fur_mask,
-                    bool multisampled, bool depth_pass) {
+    void FinishDraw(const State& s, const ProgramShading* shading, Image* rt, Image* ds, Image* color_target,
+                    const Image& target, bool fur_mask, bool multisampled, bool depth_pass) {
         Self& self = Backend();
         if (self.hud_.bars && color_target) self.HudBars(*color_target, target);
         if (rt) {
             if (fur_mask) rt->fur_frame = self.frame_;
+            // ProgramShading::glow_capped: the frame's alpha written (the fur mark, most of what super fur leaves
+            // there, or the draw's own), so the title's glow gather reads it capped (kTexFurGlow), as Vulkan's
+            const uint32_t cw = SimpleState(s, kMColorWriteEnable);
+            if (shading && shading->glow_capped && (((cw >> 24) & 1) || (fur_mask && (cw & 0x010101)))) {
+                fur_glow_rt_ = rt;
+                fur_glow_frame_ = self.frame_;
+            }
             self.MarkWritten(*rt, multisampled);
         }
         if (ds && (SimpleState(s, kMZWriteEnable) || depth_pass || s.rs[kRsStencilEnable]))

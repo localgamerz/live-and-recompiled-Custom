@@ -15,6 +15,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -52,6 +55,11 @@
 
 void x86_profile_dump();  // cpu/dispatch.cpp
 void x86_profile_mark();
+
+#ifdef __APPLE__
+#include <memory>
+static void (*g_imgui_ime)(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData*);
+#endif
 
 namespace app {
 
@@ -262,6 +270,12 @@ void ApplyNow() {
             SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(target), SDL_WINDOWPOS_CENTERED_DISPLAY(target));
     }
     StoreDesktop();
+    const Mode d = Desktop();
+    LOGR("window: %s at %ux%u%s (desktop %ux%u, pixel density %.2f; borderless draws %.0f%% of the window's pixels "
+         "across)",
+         s.display_mode == DisplayMode::Fullscreen ? "fullscreen" : "borderless", s.width, s.height,
+         change ? ", the display's mode changed" : (s.display_mode == DisplayMode::Fullscreen ? ", the desktop's mode" : ""),
+         d.width, d.height, double(PixelDensity()), double(ResolutionShare()) * 100.0);
 }
 
 // to GameInfo::message; true: the game took it
@@ -643,6 +657,12 @@ const std::filesystem::path& ExePath() {
         wchar_t p[MAX_PATH];
         DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
         return n ? std::filesystem::path(p) : std::filesystem::path();
+#elif defined(__APPLE__)
+        char p[PATH_MAX] = {};
+        uint32_t size = sizeof(p);
+        if (_NSGetExecutablePath(p, &size) != 0) return std::filesystem::path();
+        char real[PATH_MAX] = {};
+        return std::filesystem::path(realpath(p, real) ? real : p);
 #else
         char p[PATH_MAX] = {};
         ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
@@ -851,9 +871,54 @@ std::vector<const char*> VulkanExtensions() {
     return names ? std::vector<const char*>(names, names + n) : std::vector<const char*>{};
 }
 
+void* VulkanLoaderProc() {
+#ifdef __APPLE__
+    return reinterpret_cast<void*>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+#else
+    return nullptr;
+#endif
+}
+
 bool VulkanSurface(void* instance, void* surface) {
+#ifdef __APPLE__
+    // macOS: the surface is a Metal view SDL adds to the window, which AppKit shows only when added on the main
+    // thread; the renderer starts on the title's, so the view is made on the window thread, waited for
+    struct Make {
+        VkInstance instance;
+        VkSurfaceKHR* surface;
+        bool ok;
+    } make{static_cast<VkInstance>(instance), static_cast<VkSurfaceKHR*>(surface), false};
+    if (!g_window) return false;
+    const bool ran = SDL_RunOnMainThread(
+        [](void* p) {
+            auto* m = static_cast<Make*>(p);
+            m->ok = SDL_Vulkan_CreateSurface(g_window, m->instance, nullptr, m->surface);
+        },
+        &make, true);
+    if (!ran) LOGE("SDL: the Vulkan surface could not be made on the main thread: %s", SDL_GetError());
+    return ran && make.ok;
+#else
     return g_window && SDL_Vulkan_CreateSurface(g_window, static_cast<VkInstance>(instance), nullptr,
                                                 static_cast<VkSurfaceKHR*>(surface));
+#endif
+}
+
+void* MetalLayer() {
+#ifdef __APPLE__
+    // the view is added to the window, which AppKit shows only when it is made on the main thread
+    struct Make {
+        SDL_MetalView view;
+    } make{nullptr};
+    if (!g_window) return nullptr;
+    if (!SDL_RunOnMainThread([](void* p) { static_cast<Make*>(p)->view = SDL_Metal_CreateView(g_window); }, &make,
+                             true)) {
+        LOGE("SDL: the Metal view could not be made on the main thread: %s", SDL_GetError());
+        return nullptr;
+    }
+    return make.view ? SDL_Metal_GetLayer(make.view) : nullptr;
+#else
+    return nullptr;
+#endif
 }
 
 void PixelSize(uint32_t& w, uint32_t& h) {
@@ -862,6 +927,8 @@ void PixelSize(uint32_t& w, uint32_t& h) {
     w = uint32_t(std::max(pw, 0));
     h = uint32_t(std::max(ph, 0));
 }
+
+float PixelDensity() { return g_window ? SDL_GetWindowPixelDensity(g_window) : 0.0f; }
 
 void UiNewFrame() {
     ImGui_ImplSDL3_NewFrame();
@@ -881,6 +948,14 @@ void Pace(uint32_t vblanks) {
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
+    // with vsync, a cap of a whole number of refreshes a frame (60 on a 60 or 120 Hz screen) waits that many of the
+    // screen's measured refreshes: a screen of 119.88 Hz otherwise drifts against a 60.000 timer, a frame's present
+    // crossing a refresh every 15 s or so and showing for one refresh and three in place of two
+    if (Vsync(Get())) {
+        const double hz = MonitorHz(), refreshes = hz / cap, whole = std::round(refreshes);
+        if (whole >= 1.0 && std::abs(refreshes - whole) < 0.05)
+            period = std::chrono::nanoseconds(uint64_t(whole / hz * 1e9));
+    }
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -986,9 +1061,28 @@ int Run(int argc, char** argv) {
     std::wstring title = app::kGame.title;
     if (app::Instance()) title += L" [" + std::to_wstring(app::Instance()) + L"]";
     const SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __APPLE__
+    // Vulkan on macOS is MoltenVK: the copy beside the game (tools/build-macos.sh puts it there), else wherever the
+    // system finds one; without it the window is made for OpenGL
+    if (gpu::RendererName() == "vulkan") {
+        const std::filesystem::path molten = app::ExeDir() / "libMoltenVK.dylib";
+        std::error_code ec;
+        const bool beside = std::filesystem::exists(molten, ec);
+        if (!SDL_Vulkan_LoadLibrary(beside ? molten.string().c_str() : nullptr)) {
+            LOGW("SDL: no Vulkan library (%s): drawing with OpenGL", SDL_GetError());
+            gpu::ForceRenderer("opengl");
+        } else {
+            LOGR("Vulkan: %s", beside ? molten.string().c_str() : "the system's library");
+        }
+    }
+#endif
+#ifdef __APPLE__
+    if (gpu::RendererName() == "metal")
+        app::g_window = SDL_CreateWindow(app::Utf8(title).c_str(), 1280, 720, flags | SDL_WINDOW_METAL);
+#endif
     // the OpenGL renderer's window is an OpenGL one (a window is made for one API): a GL 4.0 core context's
     // framebuffer, double buffered, no depth of its own (gpu/opengl.cpp draws into its own targets)
-    if (gpu::RendererName() == "opengl") {
+    if (!app::g_window && gpu::RendererName() == "opengl") {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -1036,6 +1130,18 @@ int Run(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_InitForVulkan(app::g_window);
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);  // the menu feeds its own (ui.cpp)
+#ifdef __APPLE__
+    // ImGui ends its frame on the renderer's thread, and the backend's text input calls (SDL_StopTextInput) remove
+    // an NSView there: AppKit throws off the main thread (crash in ImGui::EndFrame). Run them on the main thread.
+    g_imgui_ime = ImGui::GetPlatformIO().Platform_SetImeDataFn;
+    ImGui::GetPlatformIO().Platform_SetImeDataFn = [](ImGuiContext* ctx, ImGuiViewport* vp, ImGuiPlatformImeData* data) {
+        struct Call { ImGuiContext* ctx; ImGuiViewport* vp; ImGuiPlatformImeData data; };
+        SDL_RunOnMainThread([](void* p) {
+            std::unique_ptr<Call> c(static_cast<Call*>(p));
+            g_imgui_ime(c->ctx, c->vp, &c->data);
+        }, new Call{ctx, vp, *data}, false);
+    };
+#endif
 
     input::Init();
     app::AddInputDevices();

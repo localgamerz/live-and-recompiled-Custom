@@ -1585,7 +1585,7 @@ public:
         }
         step(8);
         draw_state_valid_=true;g_perf.d_record+=PerfMs(record_start);
-        FinishDraw(s,rt,ds,color_target,target,fur_mask,multi,depth_p!=nullptr);
+        FinishDraw(s,shading,rt,ds,color_target,target,fur_mask,multi,depth_p!=nullptr);
         DebugPointRaster(a,c,target,views,samplers);
         if(trace_color_material_ && rt) {
             const auto dir=std::filesystem::path(diag::WEnv(L"XBE_D3D11_EFFECT_TRACE"))/("capture-"+std::to_string(effect_capture_));
@@ -1598,6 +1598,7 @@ public:
         CopySurfaces(src,dst,count,rects,points);
     }
     void Present(const Surface& front) override {
+        RollWorldFog();
         if(!ctx_)return;
         Image* image=FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image,hdr_mask_);

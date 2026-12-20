@@ -12,6 +12,7 @@
 //   CopyPixels(source, from, destination, to), the rectangles in guest pixels
 //   BeforeResize(), before targets are replaced
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -24,6 +25,13 @@
 #include "kernel/memory.h"
 
 namespace gpu {
+
+// a backend whose temporal upscaler anti-aliases the picture itself says so (UpscalerOwnsAa): no MSAA or SMAA then
+template <class B>
+bool BackendOwnsAa(B& backend) {
+    if constexpr (requires { backend.UpscalerOwnsAa(); }) return backend.UpscalerOwnsAa();
+    else return false;
+}
 
 // XDK surface headers store physical addresses; texture descriptions and locks use virtual addresses. Every resource
 // lookup must use the same canonical form.
@@ -52,6 +60,8 @@ protected:
         ms->data = image.data;
         ms->samples = samples;
         if (!Backend().CreateTargetImage(*ms)) return false;
+        // a backend that resolves as the multisampled copy's pass ends (Metal) keeps what it resolves into
+        if constexpr (requires { ms->resolve = image.tex; }) ms->resolve = image.tex;
         image.ms = std::move(ms);
         image.newest = Image::Newest::Single;
         return true;
@@ -64,15 +74,22 @@ protected:
         if (!guest.w || !guest.h || guest.w > 8192 || guest.h > 8192) return nullptr;
         const auto key = ResourceKey(surface.data, depth);
         auto it = targets_.find(key);
-        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h) {
+        Self& self = Backend();
+        // a backend that makes some targets larger than the render scale (Metal's shadow silhouettes): its factor
+        float boost = 1.0f;
+        if constexpr (requires { self.SizeBoost(mem::VirtualFromPhysical(surface.data), depth); })
+            boost = self.SizeBoost(mem::VirtualFromPhysical(surface.data), depth);
+        bool boosted = true;
+        if constexpr (requires { it->second.boost; }) boosted = it != targets_.end() && it->second.boost == boost;
+        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h && boosted) {
             it->second.frame = frame_;
             return &it->second;
         }
-        Self& self = Backend();
         Image im;
         im.guest = guest;
-        im.w = self.RenderSize(guest.w * render_scale_.x);
-        im.h = self.RenderSize(guest.h * render_scale_.y);
+        im.w = self.RenderSize(guest.w * render_scale_.x * boost);
+        im.h = self.RenderSize(guest.h * render_scale_.y * boost);
+        if constexpr (requires { im.boost; }) im.boost = boost;
         im.data = mem::VirtualFromPhysical(surface.data);
         im.depth = depth;
         im.surface = surface;
@@ -125,11 +142,20 @@ protected:
     // the render resolution and MSAA the settings ask for, the targets remade when they change
     void ApplyRenderScale() {
         Self& self = Backend();
-        const auto [picture_w, picture_h] = Self::ViewportSize(self.PictureViewport());
+        // the picture's size: its place in the window, or borderless at a resolution that resolution's (ResolutionShare)
+        const auto [place_w, place_h] = Self::ViewportSize(self.PictureViewport());
+        const float share = app::ResolutionShare();
+        const float picture_w = float(place_w) * share, picture_h = float(place_h) * share;
         const auto& set = app::Get();
-        const float percent = set.render_percent / 100.0f;
+        // a temporal upscaler's quality setting picks the render size under the screen (UpscalePercent, where the
+        // backend has one and it runs), else the render size setting
+        float upscale = 0.0f;
+        if constexpr (requires { self.UpscalePercent(); }) upscale = self.UpscalePercent();
+        const uint32_t render_percent = upscale > 0.0f ? uint32_t(std::lround(upscale)) : app::RenderPercent();
+        const float percent = upscale > 0.0f ? upscale / 100.0f : render_percent / 100.0f;
         const GuestExtent requested{self.RenderSize(picture_w * percent), self.RenderSize(picture_h * percent)};
-        const uint32_t wanted = set.smaa ? 1 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
+        const uint32_t wanted = set.smaa || BackendOwnsAa(self) ? 1
+                                : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
         if (requested.w == requested_frame_.w && requested.h == requested_frame_.h && wanted == requested_samples_)
             return;
         requested_frame_ = requested;
@@ -140,7 +166,7 @@ protected:
         const app::Scale next{float(requested.w) / guest_frame_.w, float(requested.h) / guest_frame_.h};
         const auto log = [&] {
             LOGR("%s: render resolution %ux%u at %u%%, %ux MSAA", Self::kName, requested.w, requested.h,
-                 set.render_percent, samples);
+                 render_percent, samples);
         };
         if (next.x == render_scale_.x && next.y == render_scale_.y && samples == samples_) {
             log();

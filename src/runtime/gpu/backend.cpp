@@ -19,14 +19,38 @@ static std::atomic<bool> g_hdr_available{false};
 bool HdrAvailable() { return g_hdr_available.load(std::memory_order_relaxed); }
 void SetHdrAvailable(bool on) { g_hdr_available.store(on, std::memory_order_relaxed); }
 
+static std::string g_forced;
+void ForceRenderer(const std::string& name) { g_forced = name; }
+
 std::string RendererName() {
+    if (!g_forced.empty()) return g_forced;
     const char* override_name = diag::Env("XBE_RENDERER");
+#ifdef __APPLE__
+    // macOS: Metal unless the settings pick OpenGL 4.1 or Vulkan through MoltenVK ("moltenvk"; the other platforms'
+    // default "vulkan", an older settings file's, is Metal here); XBE_RENDERER names any
+    if (override_name && *override_name) return override_name;
+    if (app::Get().renderer == "moltenvk") return "vulkan";
+    return app::Get().renderer == "opengl" ? "opengl" : "metal";
+#else
     return override_name && *override_name ? override_name : app::Get().renderer;
+#endif
 }
 
 // An unknown renderer name selects Vulkan. OpenGL everywhere, Windows can also select D3D11.
 std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok) {
     const std::string name = RendererName();
+    // which renderer starts and what chose it: XBE_RENDERER over the settings', or a fallback (macOS: no MoltenVK)
+    const char* env = diag::Env("XBE_RENDERER");
+    LOGR("Renderer: %s (setting \"%s\"%s)", name.c_str(), app::Get().renderer.c_str(),
+         env && *env ? ", XBE_RENDERER overrides it" : !g_forced.empty() ? ", fallback" : "");
+#ifdef __APPLE__
+    if (name == "metal") {
+        auto backend = CreateMetalBackend();
+        ok = backend->Init(width, height);
+        if (!ok) LOGE("metal: cannot start the renderer");
+        return backend;
+    }
+#endif
     if (name == "opengl") {
         auto backend = CreateOpenGLBackend();
         ok = backend->Init(width, height);

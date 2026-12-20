@@ -172,8 +172,13 @@ std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok
 inline std::unique_ptr<Backend> g_early;
 std::unique_ptr<Backend> CreateVulkanBackend();
 std::unique_ptr<Backend> CreateOpenGLBackend();
+#ifdef __APPLE__
+std::unique_ptr<Backend> CreateMetalBackend();
+#endif
 // the renderer to draw with: XBE_RENDERER, else the settings' (app::Settings::renderer); the window is made for it
 std::string RendererName();
+// the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK)
+void ForceRenderer(const std::string& name);
 #ifdef _WIN32
 std::unique_ptr<Backend> CreateD3D11Backend();
 #endif
@@ -208,6 +213,8 @@ inline bool DlssCnn(uint32_t network) {
 inline std::atomic<int> g_fsr3_state{0};
 // FSR 3's frame generation likewise (the Vulkan renderer's gpu/fsr3_fg.cpp), for the menu
 inline std::atomic<int> g_fsr3_fg_state{0};
+// MetalFX frame generation (the Metal renderer's): 0 not asked yet, 1 can run, 2 failed to start, 3 not on this system or GPU
+inline std::atomic<int> g_mfx_fg_state{0};
 // DLSS frame generation (NGX in the DLSS module): 0 none, 1 can run, 2 failed to start or isn't on this GPU, 3 no module
 inline std::atomic<int> g_dlssg_state{0};
 // the most pictures NGX makes between two (3 on an RTX 50 series card, 1 before): 0 until NGX has been asked
@@ -217,6 +224,13 @@ inline std::atomic<int> g_dlssg_between{0};
 inline std::atomic<bool> g_d3d11{false};
 // the OpenGL renderer draws: the menu greys out the same as for D3D11, which it matches
 inline std::atomic<bool> g_opengl{false};
+// the Metal renderer draws (g_opengl is set with it, for the menu's greying)
+inline std::atomic<bool> g_metal{false};
+// MetalFX's temporal scaler could not be made: the spatial one stands in. The menu reads the upscaler setting
+// (metalfx_temporal) as anti-aliasing the picture (MetalBackend::UpscalerOwnsAa: MSAA and SMAA greyed out) and as
+// setting the render size (UpscalePercent: the quality row) only while this is false; from the setting, not a flag set
+// each frame shown, so the rows follow a change at once
+inline std::atomic<bool> g_metalfx_temporal_failed{false};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
 // menu greys the setting out where it doesn't (D3D11, OpenGL, or a device with no queue to spare)

@@ -39,6 +39,10 @@ constexpr int kTexDepthLayoutShift = 5;
 // threshold of its own: a fur shell's motion pass, which takes the draw's alpha test (-0.0f's bits)
 constexpr uint32_t kDepthPassAlphaOnly = 0x80000000u;
 
+// PixelKey::proj's top bit: a point sprite drawn without a geometry shader (Vulkan's g_point_size), whose pixel shader
+// takes the corners from the point coordinate; none other reads it, as Metal has it for points alone
+constexpr uint32_t kProjPointSprite = 1u << 31;
+
 struct PixelKey {
     uint32_t programmable = 0;
     // combiners, straight from D3DPIXELSHADERDEF
@@ -49,7 +53,7 @@ struct PixelKey {
     TexInfo tex[4];
     uint32_t alphakill = 0;  // bit per stage
     uint32_t flat = 0, two_sided = 0;
-    uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
+    uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w; kProjPointSprite
     uint32_t quad = 0;       // a screen quad: QuadHlsl
     uint32_t shading = 0;    // g_program_shading's entry for the draw's vertex program, 1 based, 0 none
     uint32_t depth_pass = 0; // a depth pass: discards what blends in fainter than the float these are the bits of
@@ -192,6 +196,9 @@ ShadingField FocusField();
 // blur (NoteSmoothDepthOfField, each frame it does), whose disc loses the strands at a quarter of the table's blur
 ShadingField HazeField();
 void NoteSmoothDepthOfField();
+// SmoothDepthOfField's, both renderers': the widest disc in console pixels, and the focus depth of the table
+float DofRadius();
+float DofFocus(const ShadingField& table);
 // a depth of field composite in one of the last two frames
 bool DepthOfFieldLately();
 
@@ -379,6 +386,13 @@ std::string QuadHlsl(std::string s);
 std::string PointHlsl();
 // a g_program_shading entry's tessellation: the hull shader (entry hs) and domain shader (ds)
 std::string TessHlsl(uint32_t shading);
+// the same without a tessellation stage (Metal): the vertex stage's HLSL (VertexHlsl's; raw when its input is VRaw) with
+// an entry "capture" that writes each vertex's outputs to the Corner buffer at u8, and a vertex stage "main" that draws
+// the buffer's triangles (indices at t9, corners at t8, parameters at b10) as grids of tp.x pieces a side, instanced
+// by triangle and 3 * tp.x * tp.x vertices each
+inline constexpr uint32_t kTessCornerBytes = 192;
+std::string TessCaptureHlsl(std::string vs, bool raw);
+std::string TessDomainHlsl(uint32_t shading);
 
 // HLSL a backend extension adds; the defaults write the console path
 struct ShaderHooks {
@@ -398,6 +412,9 @@ struct ShaderHooks {
     virtual std::string Output() const;
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
+// set by a backend whose samplers cannot take a mip bias (Metal) before its shaders are made: stage i's fetches are
+// SampleBias by DrawConstants::ext[i], which it fills (the game's own bias, and an upscaler's)
+inline bool g_shader_sample_bias = false;
 
 // the constant buffer layout both stages share, register b1
 struct DrawConstants {
@@ -411,7 +428,7 @@ struct DrawConstants {
     float bump[4][4];   // 00 01 10 11
     float bumpl[4][4];  // scale offset
     float wvp[16];      // fixed function
-    float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
+    float ext[4];       // a backend extension's, declared by ShaderHooks::Constants; g_shader_sample_bias: each stage's mip bias
     float spread[4][4]; // kTexWide: tap step in uv, taps per axis
     // fixed function, lit in view space
     float wv[16];

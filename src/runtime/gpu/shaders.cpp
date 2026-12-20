@@ -40,6 +40,12 @@ struct VOut {
     float4 tc3 : TEXCOORD3;
     float fogamt : TEXCOORD4;
     float psize : TEXCOORD6;  // a point's size in console pixels, PointHlsl reads it
+#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_VS)
+    float ptsz : XBE_POINTSIZE;   // no geometry shader (Vulkan's g_point_size): the point's size in host pixels
+#endif
+#if defined(XBE_POINT_SPRITE) && defined(XBE_STAGE_PS)
+    float2 ptco : XBE_POINTCOORD;  // ... and where in the point a pixel is, 0, 0 at the top left
+#endif
 )";
 // a motion pass's shaders (MotionVertexHlsl) hand on the position as drawn and as the picture before had it, in clip
 // space, and read the constants the picture before had as cp, the fixed function's transform as mwvp
@@ -277,6 +283,18 @@ const char* kVsEpilogue = R"(
     o.fogamt = fogfactor(oFog.x);
     o.psize = oPts.x;
 )";
+// no geometry shader (Vulkan's g_point_size): the point's size and place as PointHlsl would have drawn it
+const char* kVsPointSize = R"(
+#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_VS)
+    // PointHlsl's quad as the API's point: as wide as the point and the half host pixel it reaches back, its middle a
+    // quarter host pixel up-left. ptpx is set for points alone
+    {
+        float px = ptpx.x > 0 ? max(ptpx.x, ptpx.y) : 1;
+        o.ptsz = max(clamp(o.psize, pts.z, pts.w), 1) * px + 0.5;
+        if (ptpx.x > 0 && ptpx.y > 0) o.pos.xy += float2(-0.25, 0.25) * 2 * o.pos.w / surf.xy / ptpx.xy;
+    }
+#endif
+)";
 const char* kVsReturn = "    return o;\n}\n";
 
 const char* kVsPrologue = R"(
@@ -436,6 +454,13 @@ std::string DotInput(uint32_t map, uint32_t src) {
     }
 }
 
+// stage i's sample at coord: with g_shader_sample_bias (a backend whose samplers have no mip bias: Metal), biased by
+// DrawConstants::ext[i], which that backend fills
+std::string StageSample(int i, const std::string& coord) {
+    if (g_shader_sample_bias) return F("tex%d.SampleBias(smp%d, %s, ext[%d])", i, i, coord.c_str(), i);
+    return F("tex%d.Sample(smp%d, %s)", i, i, coord.c_str());
+}
+
 // texture shader stage i, per its mode
 std::string TexFetch(const PixelKey& k, int i) {
     uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
@@ -452,22 +477,22 @@ std::string TexFetch(const PixelKey& k, int i) {
     };
     auto tex2d = [&](const std::string& uv) {
         if (t.flags & kTexWide) return F("spreadtap%d(%s, spread[%d], %s)", i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-        return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
+        return StageSample(i, uv);
     };
     auto cube = [&](const std::string& dir) {
         std::string c = Hooks().Cube(t, i, dir);
-        return c.empty() ? F("tex%d.Sample(smp%d, %s)", i, i, dir.c_str()) : c;
+        return c.empty() ? StageSample(i, dir) : c;
     };
     auto sample2 = [&](const std::string& uv) {
         if (t.kind == kTex2D) return tex2d(F("(%s)%s", uv.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube("float3(" + uv + ", 1)");
-        if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, float3(%s, 0))", i, i, uv.c_str());
+        if (t.kind == kTex3D) return StageSample(i, F("float3(%s, 0)", uv.c_str()));
         return std::string("float4(0,0,0,1)");
     };
     auto sample3 = [&](const std::string& uvw) {
         if (t.kind == kTex2D) return tex2d(F("(%s).xy%s", uvw.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube(uvw);
-        if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, %s)", i, i, uvw.c_str());
+        if (t.kind == kTex3D) return StageSample(i, uvw);
         return std::string("float4(0,0,0,1)");
     };
     auto depth = [&](const std::string& ref) {
@@ -834,6 +859,7 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         s += ProgramBody(prog, regs, "m", "cp", false, unused);
     }
     s += kVsEpilogue;
+    s += kVsPointSize;
     if (motion) s += kVsMotionEpilogue;
     // a program that never writes oFog leaves its draws unfogged: Conker's blood drops (point sprites) are drawn with
     // the vertex fog the library pushes for D3DFOG_NONE, which on a zero oFog came out flat fog color
@@ -926,8 +952,10 @@ std::string RunConstantsHlsl(const std::string& s, const std::vector<uint16_t>& 
     const size_t at = out.find(head);
     if (at == std::string::npos) return {};
     out.replace(at, head.size(),
-                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    uint run_n, run_stride;\n"
-                  "    rv.GetDimensions(run_n, run_stride);\n    rb = rv[min(run_vid, run_n - 1)] * %u;",
+                // each vertex's draw read as it is: the run's indices name its vertices only. No GetDimensions:
+                // MoltenVK's buffer length came short under push descriptors, the clamp gave a run's vertices its
+                // first draw's registers (the title's letters at their shadow's place in frame generation's pictures)
+                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    rb = rv[run_vid] * %u;",
                   input.c_str(), uint32_t(regs.size())));
     return out;
 }
@@ -1168,7 +1196,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     }
     s += "    oFog = " + v(5, "float4(0,0,0,0)") + ";\n";
     // D3DRS_POINTSIZE, scaled by the eye distance under D3DRS_POINTSCALEENABLE: Vh * size * sqrt(1 / (A + B d + C d^2))
-    if (pretransformed) return s + "    oPts.x = pts.x;\n" + kVsEpilogue + kVsReturn;
+    if (pretransformed) return s + "    oPts.x = pts.x;\n" + kVsEpilogue + kVsPointSize + kVsReturn;
     s += "    float de = length(vp);\n";
     s += "    oPts.x = pts.y ? pts.x * pts.y * rsqrt(max(ptsk.x + ptsk.y * de + ptsk.z * de * de, 1e-20)) : pts.x;\n";
     s += R"(
@@ -1192,6 +1220,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.fogamt = fogfactor(abs(cp.z));
     o.psize = oPts.x;
 )";
+    s += kVsPointSize;
     // a ProgramShading's texture_key entry: the positions its pixel shader works in, then its own hook
     if (shading) s += "    o.x0 = float4(vp, 1);\n    o.x1 = float4(ip.xyz, 1);\n" + std::string(Shading(shading).fixed_vs) + "\n";
     return s + kVsReturn;
@@ -1200,7 +1229,8 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 
 std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     motion = motion && !k.quad;
-    std::string s = Common(k.shading, motion);
+    std::string s = (k.proj & kProjPointSprite) ? "#define XBE_POINT_SPRITE\n" : "";
+    s += Common(k.shading, motion);
     s += PsHelpers();
     bool soft = k.shading && Shading(k.shading).soft;
     if (soft) s += kPsSoftAlphaTest;
@@ -1212,6 +1242,14 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     }
     s += motion ? "float4 shade(VOut i, bool front) {\n" : "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
+    // a point sprite's corners from the point coordinate, where no geometry shader set them (PointHlsl); ptsk.w is set
+    // for points alone. On the locals: a variant's edits of the coordinates (QuadHlsl's unstretch) find the
+    // line above alone
+    if (k.proj & kProjPointSprite)
+        s += "#if defined(XBE_POINT_SPRITE) && defined(XBE_STAGE_PS)\n"
+             "    if (ptsk.w == 1) tc3 = float4(i.ptco, 0, 1);\n"
+             "    if (ptsk.w == 2) tc0 = float4(i.ptco, 0, 1);\n"
+             "#endif\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
@@ -1294,9 +1332,9 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
                           i, i, i, norm.c_str(), i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
                 body += F("float4 t%d = spreadtap%d(%s, spread[%d], %s);\n", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTex2D) body += F("float4 t%d = %s;\n", i, StageSample(i, uv).c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
-            else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
+            else if (t.kind) body += F("float4 t%d = %s;\n", i, StageSample(i, F("tc%d.xyz", i)).c_str());
             else body += F("float4 t%d = float4(0,0,0,1);\n", i);
             body += Unoffset(t, i);
             body += Hooks().Fetched(t, i);
@@ -1386,6 +1424,12 @@ void main(point VOut v[1], inout TriangleStream<VOut> strip) {
 )";
 }
 
+// the corners' values blended by the weights b, what the domain shader starts from (p the corners, o the result)
+static const char* const kTessBlend = R"(#define BLEND(n) o.n = p[0].n * b.x + p[1].n * b.y + p[2].n * b.z;
+    BLEND(pos) BLEND(d0) BLEND(d1) BLEND(b0) BLEND(b1) BLEND(tc0) BLEND(tc1) BLEND(tc2) BLEND(tc3) BLEND(fogamt)
+    BLEND(psize) BLEND(x0) BLEND(x1)
+)";
+
 // The edge factors depend on an edge's two ends alone, so triangles sharing one split it alike and leave no cracks; an
 // edge reaching behind the eye takes the most. fractional_odd partitioning grows the pieces smoothly as an edge nears.
 // A triangle wholly off one side of the screen, a quarter of it past the edge, is dropped, and one with two corners
@@ -1432,10 +1476,116 @@ VOut hs(InputPatch<VOut, 3> p, uint i : SV_OutputControlPointID) { return p[i]; 
 [domain("tri")]
 VOut ds(Factors f, float3 b : SV_DomainLocation, const OutputPatch<VOut, 3> p) {
     VOut o;
-#define BLEND(n) o.n = p[0].n * b.x + p[1].n * b.y + p[2].n * b.z;
-    BLEND(pos) BLEND(d0) BLEND(d1) BLEND(b0) BLEND(b1) BLEND(tc0) BLEND(tc1) BLEND(tc2) BLEND(tc3) BLEND(fogamt)
-    BLEND(psize) BLEND(x0) BLEND(x1)
+)" + std::string(kTessBlend);
+    if (shading) s += std::string(Shading(shading).tess) + "\n";
+    return s + "    return o;\n}\n";
+}
+
+// Tessellation on a GPU API with no tessellation stage that suits (Metal's wants compute factors and another function
+// kind): the vertex shader runs over the draw's vertices into a buffer (TessCaptureHlsl, rasterization off), then a
+// second vertex shader draws every triangle as a grid of N by N pieces (TessDomainHlsl): each vertex of it reads its
+// triangle's three corners, blends them as the domain shader does and runs the program's tess code. The grid is as
+// fine everywhere (the draw's N, set by the caller) rather than by screen size, which costs vertices but leaves no
+// cracks between triangles; an edge is blended in its corners' order of index, so neighbours get the same points.
+static const char* const kCornerStruct = R"(
+struct Corner {
+    float4 pos, d0, d1, b0, b1, tc0, tc1, tc2, tc3;
+    float4 fp;  // fogamt, psize
+    float4 x0, x1;
+};
 )";
+
+std::string TessCaptureHlsl(std::string vs, bool raw) {
+    const size_t at = vs.find("VOut main(");
+    if (at == std::string::npos) return {};
+    vs.replace(at + 5, 4, "corner");
+    vs += kCornerStruct;
+    vs += "RWStructuredBuffer<Corner> corners : register(u8);\n";
+    // void: no output, so SPIRV-Cross writes a vertex function returning void, which a pipeline without rasterization
+    // takes (a float4 position from one left Metal without the capture's pipeline, and the water undrawn)
+    vs += F("void capture(%s, uint vid : SV_VertexID) {\n", raw ? "VRaw ri" : "VIn i");
+    vs += F("    VOut o = corner(%s);\n", raw ? "ri" : "i");
+    vs += R"(    Corner c;
+    c.pos = o.pos; c.d0 = o.d0; c.d1 = o.d1; c.b0 = o.b0; c.b1 = o.b1;
+    c.tc0 = o.tc0; c.tc1 = o.tc1; c.tc2 = o.tc2; c.tc3 = o.tc3;
+    c.fp = float4(o.fogamt, o.psize, 0, 0);
+    c.x0 = o.x0; c.x1 = o.x1;
+    corners[vid] = c;
+}
+)";
+    return vs;
+}
+
+std::string TessDomainHlsl(uint32_t shading) {
+    std::string s = Common(shading) + kVsHelpers + R"(
+Texture2D tex0 : register(t0);
+SamplerState smp0 : register(s0);
+Texture2D tex1 : register(t1);
+SamplerState smp1 : register(s1);
+Texture2D tex2 : register(t2);
+SamplerState smp2 : register(s2);
+Texture2D tex3 : register(t3);
+SamplerState smp3 : register(s3);
+)" + kCornerStruct + R"(
+// x: pieces a side, y: the indices' kind (0 none, 1 16 bit, 2 32 bit), z: the draw's base vertex
+cbuffer TP : register(b10) { int4 tp; };
+StructuredBuffer<Corner> corners : register(t8);
+ByteAddressBuffer indices : register(t9);
+uint VertexOf(uint n) {
+    uint v = n;
+    if (tp.y == 1) {
+        uint w = indices.Load((n >> 1) * 4);
+        v = (n & 1) ? (w >> 16) : (w & 0xFFFF);
+    } else if (tp.y == 2) {
+        v = indices.Load(n * 4);
+    }
+    return uint(int(v) + tp.z);
+}
+VOut Fetch(uint v) {
+    Corner c = corners[v];
+    VOut o = (VOut)0;
+    o.pos = c.pos; o.d0 = c.d0; o.d1 = c.d1; o.b0 = c.b0; o.b1 = c.b1;
+    o.tc0 = c.tc0; o.tc1 = c.tc1; o.tc2 = c.tc2; o.tc3 = c.tc3;
+    o.fogamt = c.fp.x; o.psize = c.fp.y;
+    o.x0 = c.x0; o.x1 = c.x1;
+    return o;
+}
+VOut main(uint vid : SV_VertexID, uint tri : SV_InstanceID) {
+    int tz_N = tp.x;
+    uint tz_ids[3] = {VertexOf(tri * 3), VertexOf(tri * 3 + 1), VertexOf(tri * 3 + 2)};
+    // the corners in the order of their indices
+    uint3 tz_order = uint3(0, 1, 2);
+    if (tz_ids[tz_order.y] < tz_ids[tz_order.x]) tz_order.xy = tz_order.yx;
+    if (tz_ids[tz_order.z] < tz_ids[tz_order.y]) tz_order.yz = tz_order.zy;
+    if (tz_ids[tz_order.y] < tz_ids[tz_order.x]) tz_order.xy = tz_order.yx;
+    VOut p[3] = {Fetch(tz_ids[tz_order.x]), Fetch(tz_ids[tz_order.y]), Fetch(tz_ids[tz_order.z])};
+    // a triangle wholly off one side of the screen, a quarter of it past the edge, is not drawn: its corners alike
+    float3 tz_cx = float3(p[0].pos.x, p[1].pos.x, p[2].pos.x), tz_cy = float3(p[0].pos.y, p[1].pos.y, p[2].pos.y);
+    float3 tz_cw = float3(p[0].pos.w, p[1].pos.w, p[2].pos.w) * 1.25;
+    bool tz_off = all(tz_cw > 0) && (all(tz_cx > tz_cw) || all(tz_cx < -tz_cw) || all(tz_cy > tz_cw) || all(tz_cy < -tz_cw));
+    // the piece, and which of its corners this vertex is
+    int tz_piece = int(vid / 3), tz_corner = int(vid % 3);
+    int tz_i = 0, tz_j = 0;
+    int tz_up = tz_N * (tz_N + 1) / 2;
+    if (tz_piece < tz_up) {
+        while (tz_piece >= tz_N - tz_j) { tz_piece -= tz_N - tz_j; tz_j++; }
+        tz_i = tz_piece;
+        if (tz_corner == 1) tz_i++;
+        if (tz_corner == 2) tz_j++;
+    } else {
+        tz_piece -= tz_up;
+        while (tz_piece >= tz_N - 1 - tz_j) { tz_piece -= tz_N - 1 - tz_j; tz_j++; }
+        tz_i = tz_piece;
+        if (tz_corner == 0) tz_i++;
+        if (tz_corner == 1) { tz_i++; tz_j++; }
+        if (tz_corner == 2) tz_j++;
+    }
+    // the point's weights on the triangle's corners (k, i, j over N), taken to the sorted order
+    float tz_w[3] = {float(tz_N - tz_i - tz_j) / tz_N, float(tz_i) / tz_N, float(tz_j) / tz_N};
+    float3 b = float3(tz_w[tz_order.x], tz_w[tz_order.y], tz_w[tz_order.z]);
+    if (tz_off) b = float3(1, 0, 0);
+    VOut o;
+)" + std::string(kTessBlend) + "    if (tz_off) return o;\n";
     if (shading) s += std::string(Shading(shading).tess) + "\n";
     return s + "    return o;\n}\n";
 }
